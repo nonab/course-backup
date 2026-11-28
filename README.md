@@ -2,11 +2,12 @@
 
 > **Content Portability & LMS Migration Tool for Creators & Educators**
 
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![GitHub Release](https://img.shields.io/github/v/release/nonab/course-backup?color=indigo&logo=github)](https://github.com/nonab/course-backup/releases/latest)
 [![Electron](https://img.shields.io/badge/GUI-Electron-blue.svg)](https://www.electronjs.org/)
 [![Node.js](https://img.shields.io/badge/Node.js-18%2B-green.svg)](https://nodejs.org/)
-[![Google Play](https://img.shields.io/badge/Course_Player-Google_Play-4285F4.svg?logo=google-play&logoColor=white)](https://play.google.com/store/apps/details?id=com.akademiapobierania.player&hl=pl)
+[![Google Play](https://img.shields.io/badge/Course_Player-Google_Play-4285F4.svg?logo=google-play&logoColor=white)](https://play.google.com/store/apps/details?id=com.akademiapobierania.player)
 [![Ko-fi](https://img.shields.io/badge/Support-Ko--fi-FF5E5B.svg?logo=ko-fi&logoColor=white)](https://ko-fi.com/nonab)
 
 **Course Backup** is an open-source data backup and migration tool designed for course creators, educators, and training providers. It enables authors to archive, export, and migrate their educational content, course structure, lessons, and assets between different learning management systems (LMS) or into self-hosted archives.
@@ -15,6 +16,7 @@ The tool extracts the complete course structure into a clean JSON specification 
 
 ---
 
+![Course Backup Demo](https://github.com/user-attachments/assets/806c71c6-0ab5-496e-a889-a8154074406c)
 ## Key Features
 
 - **Modern Desktop App (Electron)**: A unified dark-mode GUI with real-time logs, live progress tracking, and interactive course selection cards.
