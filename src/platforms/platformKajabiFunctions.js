@@ -33,6 +33,13 @@ async function login(page, { username, password }) {
 
   const loginUrlBefore = page.url();
 
+  // Accept cookies early if overlay is present to prevent blocking inputs/submit
+  const earlyCookieBtn = await page.$('#cookiescript_accept, .cookie-accept, #accept-cookies, [id*="cookie"] button');
+  if (earlyCookieBtn) {
+    await earlyCookieBtn.click().catch(() => {});
+    await new Promise(r => setTimeout(r, 500));
+  }
+
   await page.type(emailSelector, username);
   await page.type('input[type="password"], input[name="member[password]"], #member_password', password);
 
@@ -172,8 +179,8 @@ async function getModules(page, baseUrl) {
       const found = [];
       const seen = new Set();
       for (const el of items) {
-        const a = el.matches('a[href*="/categories/"]') ? el : el.querySelector('a[href*="/categories/"], a');
-        if (!a || !a.href || a.href.endsWith('/categories') || a.href.endsWith('/categories/') || a.href.includes('#')) continue;
+        const a = el.matches('a[href*="/categories/"]') ? el : el.querySelector('a[href*="/categories/"]');
+        if (!a || !a.href || a.href.includes('/posts/') || a.href.endsWith('/categories') || a.href.endsWith('/categories/') || a.href.includes('#')) continue;
         const titleEl = el.querySelector('p.syllabus__title, h2, h3, .title, [class*="title"]') || a;
         const title = titleEl ? titleEl.textContent.trim() : '';
         if (title && !seen.has(a.href)) {
@@ -193,9 +200,12 @@ async function getLessons(page, moduleUrl) {
   const lessonPages = await getAllPages(page, moduleUrl, 'a[href*="?page="]');
   const lessons = [];
 
+  const catMatch = moduleUrl.match(/\/categories\/(\d+)/);
+  const currentCategoryId = catMatch ? catMatch[1] : null;
+
   for (const pageUrl of lessonPages) {
     await page.goto(pageUrl, { waitUntil: "domcontentloaded" });
-    const pageLessons = await page.evaluate(() => {
+    const pageLessons = await page.evaluate((currentCategoryId) => {
       // 1. Syllabus items (motyw klasyczny)
       const syllabusItems = Array.from(document.querySelectorAll('div.syllabus__item'));
       if (syllabusItems.length > 0) {
@@ -223,9 +233,20 @@ async function getLessons(page, moduleUrl) {
       }
 
       // 3. Fallback: uniwersalny skan linków do postów
+      // Jeśli jesteśmy na stronie konkretnej kategorii, filtrujemy linki tylko do tej kategorii
+      // (zapobiega to zbieraniu wszystkich postów z bocznego paska nawigacyjnego całego kursu)
       const seen = new Set();
-      return Array.from(document.querySelectorAll('a.product-outline-post, a[href*="/posts/"]'))
-        .filter(a => a.href && a.href.includes('/posts/') && !a.href.includes('#'))
+      let postLinks = Array.from(document.querySelectorAll('a.product-outline-post, a.outline-post-wrap, a[href*="/posts/"]'))
+        .filter(a => a.href && a.href.includes('/posts/') && !a.href.includes('#'));
+
+      if (currentCategoryId) {
+        const catScoped = postLinks.filter(a => a.href.includes(`/categories/${currentCategoryId}/posts/`));
+        if (catScoped.length > 0) {
+          postLinks = catScoped;
+        }
+      }
+
+      return postLinks
         .map(a => {
           if (seen.has(a.href)) return null;
           seen.add(a.href);
@@ -233,7 +254,7 @@ async function getLessons(page, moduleUrl) {
           return title ? { url: a.href, title } : null;
         })
         .filter(Boolean);
-    });
+    }, currentCategoryId);
     lessons.push(...pageLessons);
   }
 
@@ -303,22 +324,30 @@ async function getStructure(page, courseUrl) {
     let curCategory = '';
     let curModule = '';
 
+    const isCategory = el => el.matches('h3.product-outline-category, .category-title, [class*="category-title"]') && el.tagName !== 'A';
+    const isSubcategory = el => el.matches('h3.product-outline-subcategory, .subcategory-title, [class*="subcategory-title"]');
+    const isPost = el => el.tagName === 'A' && (
+      el.matches('.product-outline-post, .outline-post-wrap, [class*="outline-post"]') ||
+      el.matches('.category_posts_wrap a, [class*="category"] a[href*="/posts/"]')
+    );
+
     const outlineItems = Array.from(document.querySelectorAll(
-      'h3.product-outline-category, h3.product-outline-subcategory, a.product-outline-post'
+      'h3.product-outline-category, h3.product-outline-subcategory, .category-title, a.product-outline-post, a.outline-post-wrap, a[class*="outline-post"], .category_posts_wrap a'
     ));
 
-    if (outlineItems.length > 0) {
-      const postsCount = outlineItems.filter(el => el.matches('a.product-outline-post')).length;
-      const digits = postsCount >= 100 ? 3 : 2;
+    const posts = outlineItems.filter(isPost);
+
+    if (posts.length > 0) {
+      const digits = posts.length >= 100 ? 3 : 2;
 
       for (const el of outlineItems) {
-        if (el.matches('h3.product-outline-category')) {
+        if (isCategory(el)) {
           curCategory = el.textContent.trim();
           curModule = curCategory;
-        } else if (el.matches('h3.product-outline-subcategory')) {
+        } else if (isSubcategory(el)) {
           const sub = el.textContent.trim();
           curModule = curCategory && curCategory !== sub ? `${curCategory} - ${sub}` : sub;
-        } else if (el.matches('a.product-outline-post')) {
+        } else if (isPost(el)) {
           const rawMod = curModule || curCategory || 'Wprowadzenie';
           let modKey = Object.keys(struct[courseTitle]).find(k => k.replace(/^M\d+\s*-\s*/, '') === rawMod);
           if (!modKey) {
@@ -330,14 +359,16 @@ async function getStructure(page, courseUrl) {
           const title = mediaBody ? mediaBody.textContent.trim() : (el.textContent.trim().replace(/\s+/g, ' ') || 'Untitled Lesson');
           const url = new URL(el.getAttribute('href'), baseUrl).href;
 
-          struct[courseTitle][modKey].push({
-            title: `${String(lessonCount++).padStart(digits, '0')} - ${modKey} - ${title}`,
-            url,
-            referer: null,
-            "video url(s)": [],
-            html: null,
-            downloads: []
-          });
+          if (!struct[courseTitle][modKey].some(item => item.url === url)) {
+            struct[courseTitle][modKey].push({
+              title: `${String(lessonCount++).padStart(digits, '0')} - ${modKey} - ${title}`,
+              url,
+              referer: null,
+              "video url(s)": [],
+              html: null,
+              downloads: []
+            });
+          }
         }
       }
     } else {
@@ -346,7 +377,13 @@ async function getStructure(page, courseUrl) {
         .filter(a => !a.href.includes('#') && a.textContent.trim());
       if (directPosts.length > 0) {
         const modKey = `M01 - ${courseTitle}`;
-        struct[courseTitle][modKey] = directPosts.map((a, idx) => ({
+        const seenUrls = new Set();
+        struct[courseTitle][modKey] = directPosts.filter(a => {
+          const u = new URL(a.getAttribute('href'), baseUrl).href;
+          if (seenUrls.has(u)) return false;
+          seenUrls.add(u);
+          return true;
+        }).map((a, idx) => ({
           title: `${String(idx + 1).padStart(2, '0')} - ${modKey} - ${a.textContent.trim().replace(/\s+/g, ' ')}`,
           url: new URL(a.getAttribute('href'), baseUrl).href,
           referer: null,

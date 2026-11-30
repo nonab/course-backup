@@ -58,6 +58,22 @@ function sanitizeFilename(filename) {
         .trim();
 }
 
+function getSkoolGroupSlug(url) {
+    if (!url) return null;
+    try {
+        const parsed = new URL(url);
+        const host = parsed.hostname.replace(/^www\./, '');
+        if (host === 'skool.com') {
+            const segments = parsed.pathname.split('/').filter(Boolean);
+            const excluded = ['login', 'signup', 'discover', 'search', 'settings', 'notifications', 'chat', 'feed', 'api', '_next', 'checkout'];
+            if (segments.length > 0 && !excluded.includes(segments[0].toLowerCase())) {
+                return sanitizeFilename(segments[0]);
+            }
+        }
+    } catch (e) { }
+    return null;
+}
+
 function getCourseInfo(course, baseUrl) {
     let courseUrl = '';
     let courseName = '';
@@ -105,6 +121,7 @@ class CourseBackupEngine extends EventEmitter {
         this.cookiesPath = options.cookiesPath || null;
         this.outputDir = options.outputDir || path.resolve(process.cwd(), 'output');
         this.mode = options.mode || 'json';
+        this.listOnly = !!options.listOnly || this.mode === 'list';
         this.headless = options.headless !== undefined ? !!options.headless : true;
         this.isAudioOnly = !!options.isAudioOnly;
         this.crss = options.crss || null;
@@ -342,7 +359,13 @@ class CourseBackupEngine extends EventEmitter {
                 hostname = this.url.replace(/^https?:\/\//, '').replace(/^www\./, '').split('/')[0];
             }
 
-            const platformDir = path.resolve(this.outputDir, hostname);
+            let platformDir = path.resolve(this.outputDir, hostname);
+            if (platformId === 'skool' || hostname === 'skool.com') {
+                const skoolGroup = getSkoolGroupSlug(this.url);
+                if (skoolGroup) {
+                    platformDir = path.join(platformDir, skoolGroup);
+                }
+            }
             if (!fs.existsSync(platformDir)) {
                 fs.mkdirSync(platformDir, { recursive: true });
             }
@@ -403,6 +426,19 @@ class CourseBackupEngine extends EventEmitter {
 
             let courses = await platformFunctions.getCourses(this.page, baseUrl, this.url);
 
+            // For multi-tenant platforms like Skool, refine platformDir if group was resolved dynamically
+            if (platformId === 'skool' || hostname === 'skool.com') {
+                const skoolGroup = getSkoolGroupSlug(this.url) ||
+                    getSkoolGroupSlug(this.page.url()) ||
+                    (courses && courses.length > 0 ? getSkoolGroupSlug(courses[0].url) : null);
+                if (skoolGroup) {
+                    platformDir = path.resolve(this.outputDir, hostname, skoolGroup);
+                    if (!fs.existsSync(platformDir)) {
+                        fs.mkdirSync(platformDir, { recursive: true });
+                    }
+                }
+            }
+
             if (!Array.isArray(courses) || courses.length === 0) {
                 // Check if this.url is merely a platform root rather than a specific course URL
                 let isPlatformRoot = false;
@@ -436,6 +472,18 @@ class CourseBackupEngine extends EventEmitter {
             });
 
             this.log(`Discovered ${normalizedCourses.length} course(s).`, 'info');
+
+            if (this.listOnly || this.mode === 'list') {
+                this.emit('courses', normalizedCourses);
+                this.updateStatus('completed', 'Course listing completed.');
+                this.log('Course listing completed successfully.', 'success');
+                if (this.browser) {
+                    await this.browser.close().catch(() => {});
+                    this.browser = null;
+                }
+                this.emit('completed', { outputDir: platformDir, courses: normalizedCourses });
+                return;
+            }
 
             let selectedCourses = [];
 
@@ -749,5 +797,6 @@ class CourseBackupEngine extends EventEmitter {
 module.exports = {
     CourseBackupEngine,
     sanitizeFilename,
-    getCourseInfo
+    getCourseInfo,
+    getSkoolGroupSlug
 };

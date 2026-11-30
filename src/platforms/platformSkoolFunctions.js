@@ -18,7 +18,9 @@ async function getCourses(page, baseUrl, platformUrl) {
     await page.goto(platformUrl, { waitUntil: 'networkidle2' });
     let classroomUrl = page.url();
     if (!classroomUrl.includes('/classroom')) {
-        classroomUrl = classroomUrl.replace(/\/$/, '') + '/classroom';
+        const groupMatch = classroomUrl.match(/(https?:\/\/[^\/]+\/[^\/?#]+)/);
+        const groupBase = groupMatch ? groupMatch[1] : classroomUrl.replace(/\/$/, '');
+        classroomUrl = groupBase + '/classroom';
         await page.goto(classroomUrl, { waitUntil: 'networkidle2' });
     }
 

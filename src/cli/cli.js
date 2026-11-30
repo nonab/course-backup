@@ -5,6 +5,7 @@ const path = require('path');
 const { CourseBackupEngine } = require('../core/engine');
 const platforms = require('../platforms');
 const { findCookieFile } = require('../core/cookieManager');
+const { parseCompositeCredentials } = require('../core/credentials');
 
 function promptUser(query) {
     const rl = readline.createInterface({
@@ -17,8 +18,8 @@ function promptUser(query) {
     }));
 }
 
-async function main() {
-    const rawArgs = process.argv.slice(2);
+async function main(customArgs = null) {
+    const rawArgs = customArgs !== null ? customArgs : process.argv.slice(2);
 
     if (rawArgs.length === 0 || rawArgs.includes('--help') || rawArgs.includes('-h')) {
         console.log(`
@@ -26,21 +27,36 @@ Course Backup CLI - Course Migration Tool for Creators
 
 Usage:
   node src/cli/cli.js <url> [username] [password] [mode] [flags]
+  node src/cli/cli.js "<url>:<username>:<password>" [mode] [flags]
+  Course-Backup.exe "<url>:<username>:<password>" [mode] [flags]
 
 Modes:
   json        Extract structure and save as JSON (default)
   all         Extract structure, download media assets and batch files
   files       Extract structure and download materials / files
+  list        List available courses and exit (no prompt, no downloading)
 
 Flags:
+  --list, -l             List available courses on account and exit
+  --json                 Output course listing as machine-readable JSON
   --cookies=<path>       Path to session cookies JSON file
   --output-dir=<path>    Custom output destination folder
   --course=<ids>         Preselect course ID(s) (e.g. 1 or 1,2 or 0 for all)
   --audio-only           Extract/generate audio-only download tasks
   --headful              Run browser in visible UI mode (useful for manual captcha)
   --help, -h             Show this help screen
+
+Examples:
+  # List all courses (composite credentials):
+  node src/cli/cli.js "https://portal.pl:user@mail.com:pass" --list
+
+  # List courses as JSON for automation:
+  node src/cli/cli.js "https://portal.pl:user@mail.com:pass" --list --json
+
+  # Export course #1 directly to JSON:
+  node src/cli/cli.js "https://portal.pl:user@mail.com:pass" json --course=1
 `);
-        process.exit(0);
+        return;
     }
 
     const positionalArgs = [];
@@ -50,15 +66,34 @@ Flags:
         if (arg.startsWith('--')) {
             const [key, val] = arg.slice(2).split('=');
             flags[key] = val !== undefined ? val : true;
+        } else if (arg.startsWith('-') && arg.length > 1) {
+            const key = arg.slice(1);
+            flags[key] = true;
         } else {
             positionalArgs.push(arg);
         }
     }
 
-    const url = positionalArgs[0];
-    const username = positionalArgs[1] || '';
-    const password = positionalArgs[2] || '';
-    const mode = positionalArgs[3] || 'json';
+    let url = positionalArgs[0] || '';
+    let username = positionalArgs[1] || '';
+    let password = positionalArgs[2] || '';
+    let mode = positionalArgs[3] || 'json';
+
+    // Check for composite credentials: URL:LOGIN:PASSWORD
+    const composite = parseCompositeCredentials(url);
+    if (composite) {
+        url = composite.url;
+        username = composite.username;
+        password = composite.password;
+        mode = positionalArgs[1] || 'json';
+    }
+
+    const isListOnly = !!(flags.list || flags.l || mode === 'list');
+    const isJsonOutput = !!flags.json;
+
+    if (isListOnly) {
+        mode = 'list';
+    }
 
     const matched = platforms.match(url);
     const isCookiesOnly = matched && (
@@ -66,11 +101,13 @@ Flags:
         matched.id === 'skool'
     );
 
-    if (isCookiesOnly && (username || password)) {
-        console.warn(`\n[INFO] Target platform (${matched.name}) uses session cookies. Username and password will be ignored.`);
-    } else if (!isCookiesOnly && ((username && !password) || (!username && password))) {
-        console.error('\n[ERROR] Both username and password must be provided for authentication (or omit both to rely on session cookies).\n');
-        process.exit(1);
+    if (!isJsonOutput) {
+        if (isCookiesOnly && (username || password)) {
+            console.warn(`\n[INFO] Target platform (${matched.name}) uses session cookies. Username and password will be ignored.`);
+        } else if (!isCookiesOnly && ((username && !password) || (!username && password))) {
+            console.error('\n[ERROR] Both username and password must be provided for authentication (or omit both to rely on session cookies).\n');
+            process.exit(1);
+        }
     }
 
     const cookiesPath = flags.cookies || findCookieFile(url, matched?.id) || null;
@@ -79,12 +116,21 @@ Flags:
     const isAudioOnly = !!flags['audio-only'];
     const headless = (flags.headful || flags['no-headless']) ? false : true;
 
-    console.log(`\nStarting Course Backup CLI`);
-    console.log(`Target: ${url}`);
-    if (cookiesPath) {
-        console.log(`Session Cookies: ${cookiesPath}`);
+    // Preserve original console.log in case of JSON output
+    const originalConsoleLog = console.log;
+    if (isJsonOutput) {
+        console.log = () => {};
+    } else {
+        console.log(`\nStarting Course Backup CLI`);
+        console.log(`Target: ${url}`);
+        if (username) {
+            console.log(`User: ${username}`);
+        }
+        if (cookiesPath) {
+            console.log(`Session Cookies: ${cookiesPath}`);
+        }
+        console.log(`Mode: ${mode}${isListOnly ? ' (listing only)' : ` | Output: ${outputDir}`}\n`);
     }
-    console.log(`Mode: ${mode} | Output: ${outputDir}\n`);
 
     const engine = new CourseBackupEngine({
         url,
@@ -95,10 +141,12 @@ Flags:
         cookiesPath,
         crss,
         isAudioOnly,
-        headless
+        headless,
+        listOnly: isListOnly
     });
 
     engine.on('log', ({ message, type }) => {
+        if (isJsonOutput) return; // Silent logs for clean JSON piping
         if (type === 'error') {
             console.error(`[ERROR] ${message}`);
         } else if (type === 'warning') {
@@ -115,6 +163,22 @@ Flags:
     });
 
     engine.on('courses', async (courses) => {
+        if (isListOnly) {
+            if (isJsonOutput) {
+                console.log = originalConsoleLog;
+                console.log(JSON.stringify(courses, null, 2));
+            } else {
+                console.log(`\nAvailable courses (${courses.length}):`);
+                console.log('----------------------------------------------------');
+                courses.forEach(c => {
+                    console.log(`[${c.id}] ${c.name}`);
+                    console.log(`    URL: ${c.url}`);
+                });
+                console.log('----------------------------------------------------\n');
+            }
+            return;
+        }
+
         console.log('\nAvailable courses:');
         console.log('0 - All Courses');
         courses.forEach(c => {
@@ -125,30 +189,51 @@ Flags:
         engine.selectCourses(choice || '0');
     });
 
-    engine.on('completed', ({ outputDir, courses }) => {
-        console.log(`\n========================================`);
-        console.log(`Migration export completed successfully!`);
-        console.log(`Export directory: ${outputDir}`);
-        console.log(`Courses exported: ${courses ? courses.length : 0}`);
-        console.log(`========================================\n`);
-        process.exit(0);
-    });
+    return new Promise((resolve, reject) => {
+        engine.on('completed', ({ outputDir: outDir, courses }) => {
+            if (isListOnly) {
+                resolve();
+                return;
+            }
 
-    engine.on('error', (err) => {
-        console.error(`\nMigration failed: ${err.message}`);
-        process.exit(1);
-    });
+            console.log(`\n========================================`);
+            console.log(`Migration export completed successfully!`);
+            console.log(`Export directory: ${outDir}`);
+            console.log(`Courses exported: ${courses ? courses.length : 0}`);
+            console.log(`========================================\n`);
+            resolve();
+        });
 
-    process.on('SIGINT', async () => {
-        console.log('\nInterrupt signal received. Cancelling...');
-        await engine.cancel();
-        process.exit(0);
-    });
+        engine.on('error', (err) => {
+            if (isJsonOutput) {
+                console.log = originalConsoleLog;
+                console.error(JSON.stringify({ error: err.message }, null, 2));
+            } else {
+                console.error(`\nMigration failed: ${err.message}`);
+            }
+            reject(err);
+        });
 
-    await engine.start();
+        process.on('SIGINT', async () => {
+            if (!isJsonOutput) console.log('\nInterrupt signal received. Cancelling...');
+            await engine.cancel();
+            resolve();
+        });
+
+        engine.start().catch(reject);
+    });
 }
 
-main().catch(err => {
-    console.error('Fatal CLI Error:', err.message);
-    process.exit(1);
-});
+if (require.main === module) {
+    main().then(() => {
+        process.exit(0);
+    }).catch(err => {
+        console.error('Fatal CLI Error:', err.message);
+        process.exit(1);
+    });
+}
+
+module.exports = {
+    main,
+    runCli: main
+};

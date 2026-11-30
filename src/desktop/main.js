@@ -1,10 +1,18 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, Menu } = require('electron');
+const electron = require('electron');
+const app = electron && typeof electron === 'object' ? electron.app : null;
+const BrowserWindow = electron && typeof electron === 'object' ? electron.BrowserWindow : null;
+const ipcMain = electron && typeof electron === 'object' ? electron.ipcMain : null;
+const dialog = electron && typeof electron === 'object' ? electron.dialog : null;
+const shell = electron && typeof electron === 'object' ? electron.shell : null;
+const Menu = electron && typeof electron === 'object' ? electron.Menu : null;
 const path = require('path');
 const fs = require('fs');
 const { CourseBackupEngine } = require('../core/engine');
 const platforms = require('../platforms');
 const downloader = require('../core/downloader');
 const { findCookieFile, getCookiesDir } = require('../core/cookieManager');
+const { parseCompositeCredentials } = require('../core/credentials');
+const { runCli } = require('../cli/cli');
 
 function toLongPath(p) {
   if (!p || typeof p !== 'string') return p;
@@ -148,26 +156,60 @@ function createWindow() {
   });
 }
 
-app.whenReady().then(() => {
-  createWindow();
+function getCliArgs() {
+  if (!app) return process.argv.slice(2);
+  const args = app.isPackaged ? process.argv.slice(1) : process.argv.slice(2);
+  return args.filter(arg => !arg.startsWith('--allow-') && !arg.startsWith('--original-') && !arg.startsWith('--inspect') && !arg.startsWith('--remote-debugging-'));
+}
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+function isCliInvocation(cliArgs) {
+  if (!cliArgs || cliArgs.length === 0) return false;
+  return cliArgs.some(arg => {
+    return arg === '--help' || arg === '-h' ||
+           arg === '--list' || arg === '-l' || arg === 'list' ||
+           arg.startsWith('http://') || arg.startsWith('https://') ||
+           !!parseCompositeCredentials(arg);
   });
-});
+}
 
-app.on('before-quit', () => {
-  cleanupAllProcesses();
-});
+if (!app) {
+  // If invoked outside of Electron GUI process, run directly in CLI mode
+  const cliArgs = getCliArgs();
+  runCli(cliArgs).then(() => process.exit(0)).catch(() => process.exit(1));
+} else {
+  app.whenReady().then(async () => {
+    const cliArgs = getCliArgs();
+    if (isCliInvocation(cliArgs)) {
+      try {
+        await runCli(cliArgs);
+        app.exit(0);
+      } catch (err) {
+        app.exit(1);
+      }
+      return;
+    }
 
-app.on('will-quit', () => {
-  cleanupAllProcesses();
-});
+    createWindow();
 
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
-});
+    app.on('activate', () => {
+      if (BrowserWindow && BrowserWindow.getAllWindows().length === 0) createWindow();
+    });
+  });
 
+  app.on('before-quit', () => {
+    cleanupAllProcesses();
+  });
+
+  app.on('will-quit', () => {
+    cleanupAllProcesses();
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit();
+  });
+}
+
+if (app && ipcMain) {
 // IPC Handler: Select download / export directory
 ipcMain.handle('select-directory', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
@@ -524,3 +566,4 @@ ipcMain.handle('cancel-batch-download', () => {
   cleanupAllProcesses();
   return true;
 });
+}
