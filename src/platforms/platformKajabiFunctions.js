@@ -145,13 +145,18 @@ async function getPaginationInfo(page) {
   return paginationInfo;
 }
 async function getAllPages(page, baseUrl, selector) {
-  const allUrls = new Set([baseUrl]);
+  const cleanBase = baseUrl.split(/[?#]/)[0];
+  const allUrls = new Set([cleanBase]);
   let currentPage = 1;
   while (true) {
-    await page.goto(`${baseUrl}?page=${currentPage}`, { waitUntil: "domcontentloaded" });
+    await page.goto(`${cleanBase}?page=${currentPage}`, { waitUntil: "domcontentloaded" });
     const pageLinks = await page.$$eval(selector, els => els.map(el => el.href).filter(h => h.includes("?page=")));
     const prevSize = allUrls.size;
-    pageLinks.forEach(link => allUrls.add(link));
+    for (const link of pageLinks) {
+      // Avoid scraping cleanBase twice when pagination explicitly includes ?page=1
+      if (/[?&]page=1(?:&|#|$)/.test(link)) continue;
+      allUrls.add(link);
+    }
     if (allUrls.size === prevSize) break;
     currentPage++;
   }
@@ -166,22 +171,33 @@ async function getModules(page, baseUrl) {
   for (const pageUrl of modulePages) {
     await page.goto(pageUrl, { waitUntil: "networkidle2" });
     const pageMods = await page.evaluate(() => {
-      const items = Array.from(document.querySelectorAll(
-        'div.syllabus__item, .category-card, .card, [class*="category"], .post_list_item'
-      ));
-      const found = [];
-      const seen = new Set();
-      for (const el of items) {
-        const a = el.matches('a[href*="/categories/"]') ? el : el.querySelector('a[href*="/categories/"], a');
-        if (!a || !a.href || a.href.endsWith('/categories') || a.href.endsWith('/categories/') || a.href.includes('#')) continue;
-        const titleEl = el.querySelector('p.syllabus__title, h2, h3, .title, [class*="title"]') || a;
-        const title = titleEl ? titleEl.textContent.trim() : '';
-        if (title && !seen.has(a.href)) {
-          seen.add(a.href);
-          found.push({ url: a.href, title });
+      const collectFrom = (elements) => {
+        const found = [];
+        const seen = new Set();
+        for (const el of elements) {
+          const a = el.matches('a[href*="/categories/"]') ? el : el.querySelector('a[href*="/categories/"]');
+          if (!a || !a.href || a.href.includes('/posts/') || a.href.endsWith('/categories') || a.href.endsWith('/categories/') || a.href.includes('#')) continue;
+          const titleEl = el.querySelector('p.syllabus__title, h2, h3, .title, [class*="title"]') || a;
+          const title = titleEl ? titleEl.textContent.trim() : '';
+          if (title && !seen.has(a.href)) {
+            seen.add(a.href);
+            found.push({ url: a.href, title });
+          }
         }
+        return found;
+      };
+
+      // Prioritize classic syllabus items first so outer [class*="category"] wrappers can't shadow titles
+      const syllabusItems = Array.from(document.querySelectorAll('div.syllabus__item'));
+      if (syllabusItems.length > 0) {
+        const syllabusMods = collectFrom(syllabusItems);
+        if (syllabusMods.length > 0) return syllabusMods;
       }
-      return found;
+
+      const fallbackItems = Array.from(document.querySelectorAll(
+        '.category-card, .card, [class*="category"], .post_list_item'
+      ));
+      return collectFrom(fallbackItems);
     });
     modules.push(...pageMods);
   }
@@ -193,9 +209,12 @@ async function getLessons(page, moduleUrl) {
   const lessonPages = await getAllPages(page, moduleUrl, 'a[href*="?page="]');
   const lessons = [];
 
+  const catMatch = moduleUrl.match(/\/categories\/(\d+)/);
+  const currentCategoryId = catMatch ? catMatch[1] : null;
+
   for (const pageUrl of lessonPages) {
     await page.goto(pageUrl, { waitUntil: "domcontentloaded" });
-    const pageLessons = await page.evaluate(() => {
+    const pageLessons = await page.evaluate((currentCategoryId) => {
       // 1. Syllabus items (motyw klasyczny)
       const syllabusItems = Array.from(document.querySelectorAll('div.syllabus__item'));
       if (syllabusItems.length > 0) {
@@ -222,10 +241,19 @@ async function getLessons(page, moduleUrl) {
         });
       }
 
-      // 3. Fallback: uniwersalny skan linków do postów
+      // 3. Fallback: uniwersalny skan linków do postów (filtrowany do bieżącej kategorii jeśli znana)
       const seen = new Set();
-      return Array.from(document.querySelectorAll('a.product-outline-post, a[href*="/posts/"]'))
-        .filter(a => a.href && a.href.includes('/posts/') && !a.href.includes('#'))
+      let postLinks = Array.from(document.querySelectorAll('a.product-outline-post, a.outline-post-wrap, a[href*="/posts/"]'))
+        .filter(a => a.href && a.href.includes('/posts/') && !a.href.includes('#'));
+
+      if (currentCategoryId) {
+        const catScoped = postLinks.filter(a => a.href.includes(`/categories/${currentCategoryId}/posts/`));
+        if (catScoped.length > 0) {
+          postLinks = catScoped;
+        }
+      }
+
+      return postLinks
         .map(a => {
           if (seen.has(a.href)) return null;
           seen.add(a.href);
@@ -233,12 +261,13 @@ async function getLessons(page, moduleUrl) {
           return title ? { url: a.href, title } : null;
         })
         .filter(Boolean);
-    });
+    }, currentCategoryId);
     lessons.push(...pageLessons);
   }
 
-  console.log(`found ${lessons.length} lesson(s)`);
-  return lessons;
+  const uniqueLessons = lessons.filter((l, i, arr) => arr.findIndex(x => x.url === l.url) === i);
+  console.log(`found ${uniqueLessons.length} lesson(s)`);
+  return uniqueLessons;
 }
 
 async function getLegacyStructure(page, courseUrl) {
@@ -252,12 +281,19 @@ async function getLegacyStructure(page, courseUrl) {
     throw new Error(`Authentication required: Encountered login page ("${courseTitle || 'Unknown'}") instead of course contents.`);
   }
 
-  await page.goto(courseUrl + "/categories", { waitUntil: "networkidle0" });
+  const categoriesUrl = courseUrl.split(/[?#]/)[0].replace(/\/+$/, '') + "/categories";
+  await page.goto(categoriesUrl, { waitUntil: "networkidle0" });
+
+  const catUrl = page.url();
+  if (catUrl.includes('/login') || catUrl.includes('/sign_in') || await page.$('input[type="password"]')) {
+    throw new Error(`Authentication required: Access to course categories redirected to login page (${catUrl}).`);
+  }
+
   console.log("Retrieving modules...");
   const modules = await getModules(page, courseUrl);
 
   if (!modules || modules.length === 0) {
-    throw new Error(`No course modules found for "${courseTitle}" at ${courseUrl}. Ensure this course is enrolled and accessible.`);
+    return null;
   }
 
   const structure = { [courseTitle]: {} };
@@ -292,81 +328,111 @@ async function getStructure(page, courseUrl) {
     throw new Error(`Authentication required: Access to course (${courseUrl}) was redirected to login page (${currentUrl}). Please verify your credentials or session cookies.`);
   }
 
-  // 1. Ekstrakcja struktury ze strony głównej kursu (motyw dropdown, flat outline oraz bezpośrednie posty)
-  const structure = await page.evaluate((baseUrl) => {
+  // 1. Extract structured outline from course homepage and capture flat post links for final fallback
+  const { structure, courseTitle, directPosts } = await page.evaluate((baseUrl) => {
     const titleEl = document.querySelector('.product-title h1, h1.panel__title, h1, h2.product_title_top');
-    const courseTitle = titleEl ? titleEl.textContent.trim() : 'Untitled Course';
-    const struct = { [courseTitle]: {} };
+    const titleText = titleEl ? titleEl.textContent.trim() : 'Untitled Course';
+    const struct = { [titleText]: {} };
 
     let modCount = 1;
     let lessonCount = 1;
     let curCategory = '';
     let curModule = '';
 
+    const isCategory = el => el.matches('h3.product-outline-category, .category-title, [class*="category-title"]') && el.tagName !== 'A';
+    const isSubcategory = el => el.matches('h3.product-outline-subcategory, .subcategory-title, [class*="subcategory-title"]');
+    const isPost = el => el.tagName === 'A' && (
+      el.matches('.product-outline-post, .outline-post-wrap, [class*="outline-post"]') ||
+      el.matches('.category_posts_wrap a, [class*="category"] a[href*="/posts/"]')
+    );
+
     const outlineItems = Array.from(document.querySelectorAll(
-      'h3.product-outline-category, h3.product-outline-subcategory, a.product-outline-post'
+      'h3.product-outline-category, h3.product-outline-subcategory, .category-title, a.product-outline-post, a.outline-post-wrap, a[class*="outline-post"], .category_posts_wrap a'
     ));
 
-    if (outlineItems.length > 0) {
-      const postsCount = outlineItems.filter(el => el.matches('a.product-outline-post')).length;
-      const digits = postsCount >= 100 ? 3 : 2;
+    const posts = outlineItems.filter(isPost);
+
+    if (posts.length > 0) {
+      const digits = posts.length >= 100 ? 3 : 2;
 
       for (const el of outlineItems) {
-        if (el.matches('h3.product-outline-category')) {
+        if (isCategory(el)) {
           curCategory = el.textContent.trim();
           curModule = curCategory;
-        } else if (el.matches('h3.product-outline-subcategory')) {
+        } else if (isSubcategory(el)) {
           const sub = el.textContent.trim();
           curModule = curCategory && curCategory !== sub ? `${curCategory} - ${sub}` : sub;
-        } else if (el.matches('a.product-outline-post')) {
+        } else if (isPost(el)) {
           const rawMod = curModule || curCategory || 'Wprowadzenie';
-          let modKey = Object.keys(struct[courseTitle]).find(k => k.replace(/^M\d+\s*-\s*/, '') === rawMod);
+          let modKey = Object.keys(struct[titleText]).find(k => k.replace(/^M\d+\s*-\s*/, '') === rawMod);
           if (!modKey) {
             modKey = `M${String(modCount++).padStart(2, '0')} - ${rawMod}`;
-            struct[courseTitle][modKey] = [];
+            struct[titleText][modKey] = [];
           }
 
           const mediaBody = el.querySelector('.media-body');
           const title = mediaBody ? mediaBody.textContent.trim() : (el.textContent.trim().replace(/\s+/g, ' ') || 'Untitled Lesson');
           const url = new URL(el.getAttribute('href'), baseUrl).href;
 
-          struct[courseTitle][modKey].push({
-            title: `${String(lessonCount++).padStart(digits, '0')} - ${modKey} - ${title}`,
-            url,
-            referer: null,
-            "video url(s)": [],
-            html: null,
-            downloads: []
-          });
+          if (!struct[titleText][modKey].some(item => item.url === url)) {
+            struct[titleText][modKey].push({
+              title: `${String(lessonCount++).padStart(digits, '0')} - ${modKey} - ${title}`,
+              url,
+              referer: null,
+              "video url(s)": [],
+              html: null,
+              downloads: []
+            });
+          }
         }
-      }
-    } else {
-      // Płaski kurs bez outline (bezpośrednie lekcje na stronie głównej)
-      const directPosts = Array.from(document.querySelectorAll('a[href*="/posts/"]'))
-        .filter(a => !a.href.includes('#') && a.textContent.trim());
-      if (directPosts.length > 0) {
-        const modKey = `M01 - ${courseTitle}`;
-        struct[courseTitle][modKey] = directPosts.map((a, idx) => ({
-          title: `${String(idx + 1).padStart(2, '0')} - ${modKey} - ${a.textContent.trim().replace(/\s+/g, ' ')}`,
-          url: new URL(a.getAttribute('href'), baseUrl).href,
-          referer: null,
-          "video url(s)": [],
-          html: null,
-          downloads: []
-        }));
       }
     }
 
-    return struct;
+    // Collect direct post links on course homepage without overriding /categories legacy themes prematurely
+    const seenDirect = new Set();
+    const collectedDirectPosts = Array.from(document.querySelectorAll('a[href*="/posts/"]'))
+      .filter(a => !a.href.includes('#') && a.textContent.trim())
+      .map(a => ({
+        title: a.textContent.trim().replace(/\s+/g, ' '),
+        url: new URL(a.getAttribute('href'), baseUrl).href
+      }))
+      .filter(item => {
+        if (seenDirect.has(item.url)) return false;
+        seenDirect.add(item.url);
+        return true;
+      });
+
+    return { structure: struct, courseTitle: titleText, directPosts: collectedDirectPosts };
   }, baseUrl);
 
-  const courseTitle = Object.keys(structure)[0];
   if (Object.keys(structure[courseTitle]).length > 0) {
     return structure;
   }
 
-  // 2. Fallback na stary motyw /categories
-  return getLegacyStructure(page, courseUrl);
+  // 2. Fallback to legacy /categories structure before assuming a flat single-module course
+  const legacyStructure = await getLegacyStructure(page, courseUrl);
+  if (legacyStructure) {
+    return legacyStructure;
+  }
+
+  // 3. Final fallback for flat courses without outline or /categories
+  if (directPosts.length > 0) {
+    const modKey = `M01 - ${courseTitle}`;
+    return {
+      [courseTitle]: {
+        [modKey]: directPosts.map((item, idx) => ({
+          title: `${String(idx + 1).padStart(2, '0')} - ${modKey} - ${item.title}`,
+          url: item.url,
+          referer: null,
+          "video url(s)": [],
+          html: null,
+          downloads: []
+        }))
+      }
+    };
+  }
+
+  throw new Error(`No course modules found for "${courseTitle}" at ${courseUrl}. Ensure this course is enrolled and accessible.`);
 }
 
 

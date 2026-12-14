@@ -104,10 +104,9 @@ const processJsonFile = async (inputFileName, displayName = null, options = {}) 
 
             if (videoUrl.includes('vimeo.com')) {
                 const refererFlag = batchReferer.length ? ` --referer "${batchReferer}"` : '';
-                const cookiesFlag = !videoUrl.startsWith('https://player') ? ' --cookies-from-browser firefox' : '';
                 const subFlags = buildSubtitleFlags({ subtitles: true, subtitlesOnly: true, subLangs, subFormat });
                 transcriptCommands.push(formatBackupItemEcho(`${fileTitle}.${targetSubExt}`));
-                transcriptCommands.push(`yt-dlp --newline --no-warnings --no-update${refererFlag} "${batchUrl}" -o "${fileTitle}.mp4"${cookiesFlag}${subFlags}`);
+                transcriptCommands.push(`yt-dlp --newline --no-warnings --no-update${refererFlag} "${batchUrl}" -o "${fileTitle}.mp4"${subFlags}`);
             } else if (videoUrl.includes('youtube.com') || videoUrl.includes('youtu.be')) {
                 const subFlags = buildSubtitleFlags({ subtitles: true, subtitlesOnly: true, subLangs, subFormat });
                 transcriptCommands.push(formatBackupItemEcho(`${fileTitle}.${targetSubExt}`));

@@ -342,13 +342,41 @@ const buildSubtitleFlags = ({ subtitles, subtitlesOnly, subLangs, subFormat }) =
 
 const formatBackupItemEcho = (itemLabel) => `echo "[backup-item] ${String(itemLabel || '').replace(/"/g, "'")}"`;
 
+/**
+ * Normalizes Vimeo URLs to the embed player format (player.vimeo.com/video/<id>?h=<hash>)
+ * to bypass web client authentication gates when downloading embedded videos with yt-dlp.
+ *
+ * @param {string} url
+ * @returns {string}
+ */
+const normalizeVimeoUrl = (url) => {
+    if (!url || typeof url !== 'string') return url;
+    // Format: https://vimeo.com/1240221026/91b29e82ce or https://player.vimeo.com/video/1240221026/91b29e82ce
+    const unlistedMatch = url.match(/(?:https?:\/\/)?(?:www\.|player\.)?vimeo\.com\/(?:video\/)?(\d+)\/([a-zA-Z0-9_-]+)/i);
+    if (unlistedMatch) {
+        return `https://player.vimeo.com/video/${unlistedMatch[1]}?h=${unlistedMatch[2]}`;
+    }
+    // Format: https://vimeo.com/1240221026?h=91b29e82ce (query param on vimeo.com)
+    const queryHashMatch = url.match(/(?:https?:\/\/)?(?:www\.)?vimeo\.com\/(\d+)\?[^#]*\bh=([a-zA-Z0-9_-]+)/i);
+    if (queryHashMatch && !url.includes('player.vimeo.com')) {
+        return `https://player.vimeo.com/video/${queryHashMatch[1]}?h=${queryHashMatch[2]}`;
+    }
+    // Format: https://vimeo.com/1240221026
+    const standardMatch = url.match(/(?:https?:\/\/)?(?:www\.)?vimeo\.com\/(\d+)(?:[?#]|$)/i);
+    if (standardMatch && !url.includes('player.vimeo.com')) {
+        return `https://player.vimeo.com/video/${standardMatch[1]}`;
+    }
+    return url;
+};
+
 const cleanAndDeduplicateVideoUrls = (videoUrls) => {
     const cleanVideoUrls = [];
     if (!Array.isArray(videoUrls)) return cleanVideoUrls;
     const seenKeys = new Set();
     for (const rawUrl of videoUrls) {
         if (!rawUrl || typeof rawUrl !== 'string') continue;
-        const unescaped = rawUrl.replace(/&amp;/g, '&').replace(/&#038;/g, '&').replace(/[–—]/g, '--');
+        const normalizedVimeo = normalizeVimeoUrl(rawUrl);
+        const unescaped = normalizedVimeo.replace(/&amp;/g, '&').replace(/&#038;/g, '&').replace(/[–—]/g, '--');
         try {
             const uObj = new URL(unescaped);
             const key = `${uObj.origin}${uObj.pathname}`.toLowerCase();
@@ -591,9 +619,6 @@ const processJsonFile = async (inputFileName, displayName = null, options = {}) 
                     // Audio-only commands using yt-dlp to extract and convert directly to MP3
                     const refererFlag = batchReferer.length ? ` --referer "${batchReferer}"` : '';
                     let extraFlags = '';
-                    if (videoUrl.includes('vimeo') && !videoUrl.startsWith('https://player')) {
-                        extraFlags += ' --cookies-from-browser firefox';
-                    }
                     if (subtitles && (videoUrl.includes('vimeo.com') || videoUrl.includes('youtube.com') || videoUrl.includes('youtu.be'))) {
                         extraFlags += buildSubtitleFlags({ subtitles, subtitlesOnly: false, subLangs, subFormat });
                     }
@@ -610,9 +635,6 @@ const processJsonFile = async (inputFileName, displayName = null, options = {}) 
                             command = `yt-dlp --newline --no-warnings --no-update --referer "${batchReferer}" "${batchUrl}" -o "${fileTitle}.mp4" -N 4`;
                         } else {
                             command = `yt-dlp --newline --no-warnings --no-update "${batchUrl}" -o "${fileTitle}.mp4" -N 4`;
-                        }
-                        if (videoUrl.includes('vimeo') && !videoUrl.startsWith('https://player')) {
-                            command += ' --cookies-from-browser firefox';
                         }
                         if (subtitles && videoUrl.includes('vimeo.com')) {
                             command += buildSubtitleFlags({ subtitles, subtitlesOnly: false, subLangs, subFormat });
@@ -707,6 +729,7 @@ module.exports = {
     ensureNumberPrefixes,
     hasProperNumberPrefix,
     cleanOldPrefix,
+    normalizeVimeoUrl,
     extractWistiaId,
     filterWistiaCaptions,
     saveWistiaTranscripts,
