@@ -140,6 +140,30 @@ function killAllDownloadProcesses() {
 }
 
 /**
+ * Removes incomplete yt-dlp temporary files (.part, .ytdl) for a given lesson base filename.
+ * Prevents HTTP 416 range errors when resuming across different media qualities (e.g. 1080p -> 224p).
+ * @param {string} dir
+ * @param {string} itemBaseName
+ * @returns {number}
+ */
+function cleanupPartialFilesForItem(dir, itemBaseName) {
+    if (!dir || !itemBaseName || !fs.existsSync(dir)) return 0;
+    let removed = 0;
+    try {
+        const prefix = `${itemBaseName}.`;
+        for (const entry of fs.readdirSync(dir)) {
+            if (entry.startsWith(prefix) && /\.(?:part(?:-Frag\d+)?|ytdl)$/i.test(entry)) {
+                try {
+                    fs.unlinkSync(path.join(dir, entry));
+                    removed++;
+                } catch (_) { }
+            }
+        }
+    } catch (_) { }
+    return removed;
+}
+
+/**
  * Checks if an executable tool is available in the local bin/ folder or globally in PATH.
  * @param {string} name e.g. 'yt-dlp' or 'ffmpeg'
  * @returns {Promise<{ found: boolean, path: string|null, source: 'local'|'system'|null }>}
@@ -148,11 +172,12 @@ async function checkTool(name) {
     const isWin = process.platform === 'win32';
     const exeName = isWin ? `${name}.exe` : name;
 
-    // 1. Check local bin/ folder (both relative to cwd and project root)
+    // 1. Check local bin/ folder (portable exe dir, cwd, and project root)
     const localCandidates = [
+        process.env.PORTABLE_EXECUTABLE_DIR ? path.resolve(process.env.PORTABLE_EXECUTABLE_DIR, 'bin', exeName) : null,
         path.resolve(process.cwd(), 'bin', exeName),
         path.resolve(__dirname, '../../bin', exeName)
-    ];
+    ].filter(Boolean);
 
     for (const p of localCandidates) {
         if (fs.existsSync(p)) {
@@ -417,6 +442,7 @@ async function downloadMaterial(fileUrl, fileName, courseDir, options = {}) {
             timeout: 60000,
             headers,
             maxRedirects: 10,
+            ...(options.signal ? { signal: options.signal } : {}),
             validateStatus: (status) => status >= 200 && status < 400
         });
     } catch (err) {
@@ -871,6 +897,18 @@ function runBatchDownload(scriptPath, options = {}) {
                 return;
             }
 
+            // Auto-clean mismatched .part files if yt-dlp hits HTTP 416 (stale partial from different format/quality)
+            if (/HTTP Error 416|Requested Range Not Satisfiable/i.test(line)) {
+                if (options.onLog) options.onLog(line, 'warning');
+                if (currentFileName) {
+                    const cleaned = cleanupPartialFilesForItem(scriptDir, currentFileName);
+                    if (cleaned > 0 && options.onLog) {
+                        options.onLog(`[Batch Downloader] Removed mismatched partial file(s) for "${currentFileName}" to prevent HTTP 416 on re-run.`, 'info');
+                    }
+                }
+                return;
+            }
+
             // If it's an error line or other meaningful output
             if (/error|failed|warning/i.test(line)) {
                 if (options.onLog) options.onLog(line, 'warning');
@@ -896,6 +934,9 @@ function runBatchDownload(scriptPath, options = {}) {
                 handleLine(streamBuffer.trim());
             }
             if (proc.isKilledByApp) {
+                if (currentFileName) {
+                    cleanupPartialFilesForItem(scriptDir, currentFileName);
+                }
                 if (options.onLog) options.onLog(`[Batch Downloader] Download stopped by user.`, 'warning');
                 return resolve(false);
             }
@@ -909,7 +950,10 @@ function runBatchDownload(scriptPath, options = {}) {
             }
         });
 
-        proc.on('error', reject);
+        proc.on('error', (err) => {
+            if (proc.isKilledByApp) return resolve(false);
+            reject(err);
+        });
     });
 }
 
@@ -923,6 +967,8 @@ module.exports = {
     downloadMaterial,
     downloadVideoInline,
     runBatchDownload,
+    registerActiveProcess,
     killProcessTree,
-    killAllDownloadProcesses
+    killAllDownloadProcesses,
+    cleanupPartialFilesForItem
 };

@@ -99,6 +99,22 @@ The desktop interface lets you:
 
 ---
 
+### Local Whisper Transcription (Optional)
+
+When **Transcripts** is checked, you can enable **Generate missing transcripts locally (.txt)** (and pick a language, default `PL`) to automatically transcribe lessons that lack platform subtitles/captions. If the video isn't downloaded locally, Course Backup fetches only the lightest audio stream (`yt-dlp`), runs `whisper-cli.exe` via `ffmpeg`, saves a clean `.txt` file, and deletes temporary audio right away.
+
+1. **Download `whisper-cli.exe` + DLLs:**
+   - **Recommended — Universal Windows x64 (AMD Radeon / Intel / NVIDIA via Vulkan + automatic CPU fallback):**  
+     Download `whisper-vulkan-bin-x64.zip` from **[nonab/whisper-vulkan-windows Releases](https://github.com/nonab/whisper-vulkan-windows/releases/latest)** *(also runs on NVIDIA GPUs without installing the CUDA Toolkit; Course Backup automatically handles AMD `KHR_coopmat` fallback and CPU fallback if needed)*.
+   - **NVIDIA GeForce (dedicated CUDA build):**  
+     Download `whisper-cublas-*-bin-x64.zip` (or standard CPU-only `whisper-bin-x64.zip`) from the official **[ggml-org/whisper.cpp Releases](https://github.com/ggml-org/whisper.cpp/releases/latest)**. *(Requires compatible NVIDIA drivers / CUDA runtime; if you only want plug-and-play GPU acceleration without extra runtime setup, use the Vulkan build above).*
+2. **Download a GGML Whisper model (`.bin`):**  
+   Download a model file such as `ggml-small-q5_1.bin` (~190 MB, recommended balance for Polish & European languages) or `ggml-base.bin` / `ggml-small.bin` from **[ggerganov/whisper.cpp on Hugging Face](https://huggingface.co/ggerganov/whisper.cpp/tree/main)**.
+3. **Where to put the files:**  
+   Extract `whisper-cli.exe` (and all accompanying `.dll` files) plus your `ggml-*.bin` model into **`bin/whisper/`** next to the app (or into **`C:\soft\whisper\`** on Windows).
+
+---
+
 ## Command Line Interface (CLI)
 
 For headless execution or script automation:

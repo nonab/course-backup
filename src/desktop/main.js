@@ -79,8 +79,23 @@ function parseCourseJsonManifest(rawPath) {
 
 let mainWindow;
 let currentEngine = null;
+let isFromJsonCancelled = false;
+let fromJsonAbortController = null;
+let localTranscribeAbortController = null;
 
 function cleanupAllProcesses() {
+  isFromJsonCancelled = true;
+  if (fromJsonAbortController) {
+    try {
+      fromJsonAbortController.abort();
+    } catch (e) { }
+  }
+  if (localTranscribeAbortController) {
+    try {
+      localTranscribeAbortController.abort();
+    } catch (e) { }
+  }
+
   try {
     downloader.killAllDownloadProcesses();
   } catch (e) { }
@@ -293,10 +308,20 @@ ipcMain.handle('parse-course-json', async (event, inputPath) => {
   return parseCourseJsonManifest(inputPath);
 });
 
-// IPC Handler: Check yt-dlp and ffmpeg media dependencies
+// IPC Handler: Check yt-dlp, ffmpeg, and optional local Whisper dependencies
 ipcMain.handle('check-dependencies', async () => {
   const { checkMediaDependencies } = require('../core/downloader');
-  return await checkMediaDependencies();
+  const { findWhisperDependencies } = require('../core/localTranscriber');
+  const [mediaDeps, whisperDeps] = await Promise.all([
+    checkMediaDependencies(),
+    findWhisperDependencies()
+  ]);
+  return {
+    ...mediaDeps,
+    whisper: whisperDeps.binary,
+    whisperModel: whisperDeps.model,
+    whisperOk: whisperDeps.allOk
+  };
 });
 
 // IPC Handler: Smart wildcard cookies finder
@@ -346,6 +371,47 @@ ipcMain.handle('run-batch-download', async (event, batPath) => {
   });
 });
 
+// IPC Handler: Generate missing transcripts locally via whisper.cpp
+ipcMain.handle('run-local-transcription', async (event, { jsonPath, courseDir, lang } = {}) => {
+  const sendLog = (message, type = 'info') => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('archive-log', { message, type });
+    }
+  };
+  const sendProgress = (percent) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('archive-progress', percent);
+    }
+  };
+  const sendStatus = (state, text = '') => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('archive-status', { state, text });
+    }
+  };
+
+  const resolvedJson = toLongPath(jsonPath);
+  const resolvedDir = toLongPath(courseDir || (resolvedJson ? path.dirname(resolvedJson) : ''));
+  const { runLocalTranscription } = require('../core/localTranscriber');
+  localTranscribeAbortController = new AbortController();
+
+  try {
+    return await runLocalTranscription(resolvedJson, resolvedDir, {
+      lang: lang || 'pl',
+      signal: localTranscribeAbortController.signal,
+      onLog: sendLog,
+      onProgress: sendProgress,
+      onStatus: sendStatus
+    });
+  } catch (err) {
+    if (localTranscribeAbortController.signal.aborted || /cancelled/i.test(err.message)) {
+      return { cancelled: true };
+    }
+    throw err;
+  } finally {
+    localTranscribeAbortController = null;
+  }
+});
+
 // IPC Handler: Start Migration / Archival process
 ipcMain.on('start-archive', async (event, data) => {
   const {
@@ -359,7 +425,9 @@ ipcMain.on('start-archive', async (event, data) => {
     includeDownloads,
     includeTranscripts,
     includeMedia,
-    audioOnly
+    audioOnly,
+    localWhisper,
+    whisperLang
   } = data;
   const finalOutPath = toLongPath(downloadPath || path.resolve(process.cwd(), 'output'));
   const resolvedCookiesPath = cookiesPath ? toLongPath(cookiesPath) : null;
@@ -385,6 +453,7 @@ ipcMain.on('start-archive', async (event, data) => {
   updateStatus('scraping', 'Initializing Scraper Engine...');
 
   try {
+    let terminalEventSent = false;
     currentEngine = new CourseBackupEngine({
       url,
       username: username || '',
@@ -397,7 +466,9 @@ ipcMain.on('start-archive', async (event, data) => {
       includeDownloads,
       includeTranscripts,
       includeMedia,
-      isAudioOnly: !!audioOnly
+      isAudioOnly: !!audioOnly,
+      localWhisper: !!localWhisper,
+      whisperLang: whisperLang || 'pl'
     });
 
     currentEngine.on('log', ({ message, type }) => sendLog(message, type));
@@ -414,6 +485,7 @@ ipcMain.on('start-archive', async (event, data) => {
     });
 
     currentEngine.on('completed', (data = {}) => {
+      terminalEventSent = true;
       sendLog('Backup exported successfully!', 'success');
       updateProgress(100);
       updateStatus('completed', 'Done');
@@ -422,7 +494,16 @@ ipcMain.on('start-archive', async (event, data) => {
       }
     });
 
+    currentEngine.on('cancelled', () => {
+      terminalEventSent = true;
+      updateStatus('cancelled', 'Stopped');
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('archive-complete', { success: false, cancelled: true });
+      }
+    });
+
     currentEngine.on('error', (err) => {
+      terminalEventSent = true;
       const isUnknownPlatform = !!err.isUnknownPlatform || (err.message && err.message.includes('No matching platform adapter'));
       updateStatus('error', isUnknownPlatform ? 'Platform not supported' : 'Error occurred');
       if (mainWindow && !mainWindow.isDestroyed()) {
@@ -431,6 +512,12 @@ ipcMain.on('start-archive', async (event, data) => {
     });
 
     await currentEngine.start();
+
+    if (!terminalEventSent && mainWindow && !mainWindow.isDestroyed()) {
+      const wasCancelled = !currentEngine || currentEngine.isCancelled;
+      updateStatus(wasCancelled ? 'cancelled' : 'completed', wasCancelled ? 'Stopped' : 'Done');
+      mainWindow.webContents.send('archive-complete', { success: !wasCancelled, cancelled: wasCancelled });
+    }
 
   } catch (err) {
     sendLog(`Fatal error: ${err.message}`, 'error');
@@ -452,7 +539,9 @@ ipcMain.on('start-from-json', async (event, data) => {
     audioOnly,
     includeDownloads,
     includeTranscripts,
-    includeMedia
+    includeMedia,
+    localWhisper,
+    whisperLang
   } = data;
 
   // Preserve sensible defaults for legacy callers
@@ -478,6 +567,9 @@ ipcMain.on('start-from-json', async (event, data) => {
       mainWindow.webContents.send('archive-status', { state, text });
     }
   };
+
+  isFromJsonCancelled = false;
+  fromJsonAbortController = new AbortController();
 
   try {
     sendStatus('downloading', 'Preparing download tasks...');
@@ -524,6 +616,7 @@ ipcMain.on('start-from-json', async (event, data) => {
           const lessons = modules[mName];
           if (!Array.isArray(lessons)) continue;
           for (const l of lessons) {
+            if (isFromJsonCancelled) break;
             if (!l || typeof l !== 'object') continue;
 
             // Extract HTML lesson content if present
@@ -543,6 +636,7 @@ ipcMain.on('start-from-json', async (event, data) => {
             if (attachmentList.length > 0) {
               downloadableCount += attachmentList.length;
               for (const item of attachmentList) {
+                if (isFromJsonCancelled) break;
                 const fileUrl = typeof item === 'object' ? (item.href || item.url) : item;
                 const fileName = typeof item === 'object' ? (item.text || item.name) : '';
                 if (!fileUrl) continue;
@@ -552,19 +646,32 @@ ipcMain.on('start-from-json', async (event, data) => {
                   sendLog(`Downloading material: ${displayName}...`, 'info');
                   await downloadMaterial(fileUrl, fileName, targetDir, {
                     cookies: cookieHeader,
-                    referer: l.url || l.referer || ''
+                    referer: l.url || l.referer || '',
+                    signal: fromJsonAbortController ? fromJsonAbortController.signal : undefined
                   });
                   materialsDownloaded++;
                   sendLog(`Downloaded material: ${displayName}`, 'success');
                 } catch (e) {
+                  if (isFromJsonCancelled) break;
                   materialsFailed++;
                   sendLog(`Notice: Could not download material "${fileName || fileUrl}": ${e.message}`, 'warning');
                 }
               }
             }
           }
+          if (isFromJsonCancelled) break;
         }
+        if (isFromJsonCancelled) break;
       }
+    }
+
+    if (isFromJsonCancelled) {
+      sendLog('Download was stopped by user.', 'warning');
+      sendStatus('cancelled', 'Stopped');
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('archive-complete', { success: false, cancelled: true });
+      }
+      return;
     }
 
     if (htmlExtractedCount > 0) {
@@ -616,6 +723,38 @@ ipcMain.on('start-from-json', async (event, data) => {
           'info'
         );
       }
+    } else {
+      sendLog(`Download batch script generated: ${batPath}`, 'success');
+      sendStatus('downloading', wantMedia ? 'Downloading media assets...' : 'Downloading transcripts...');
+
+      const success = await downloader.runBatchDownload(batPath, {
+        onLog: (line, type) => sendLog(line, type),
+        onProgress: (percent) => sendProgress(percent),
+        onStatus: (state, text) => sendStatus(state, text)
+      });
+
+      if (success === false || isFromJsonCancelled) {
+        sendLog('Download was stopped by user.', 'warning');
+        sendStatus('cancelled', 'Stopped');
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('archive-complete', { success: false, cancelled: true });
+        }
+        return;
+      }
+    }
+
+    if (wantTranscripts && localWhisper && !isFromJsonCancelled) {
+      const { runLocalTranscription } = require('../core/localTranscriber');
+      await runLocalTranscription(jsonPath, targetDir, {
+        lang: whisperLang || 'pl',
+        signal: fromJsonAbortController ? fromJsonAbortController.signal : undefined,
+        onLog: (line, type) => sendLog(line, type),
+        onProgress: (percent) => sendProgress(percent),
+        onStatus: (state, text) => sendStatus(state, text)
+      });
+    }
+
+    if (!isFromJsonCancelled) {
       sendLog('All selected items from the course manifest are complete.', 'success');
       sendProgress(100);
       sendStatus('completed', 'Done');
@@ -623,45 +762,33 @@ ipcMain.on('start-from-json', async (event, data) => {
         mainWindow.webContents.send('archive-complete', {
           success: true,
           isFromJson: true,
-          outputDir: targetDir
-        });
-      }
-      return;
-    }
-
-    sendLog(`Download batch script generated: ${batPath}`, 'success');
-    sendStatus('downloading', wantMedia ? 'Downloading media assets...' : 'Downloading transcripts...');
-
-    const success = await downloader.runBatchDownload(batPath, {
-      onLog: (line, type) => sendLog(line, type),
-      onProgress: (percent) => sendProgress(percent),
-      onStatus: (state, text) => sendStatus(state, text)
-    });
-
-    if (success !== false) {
-      sendProgress(100);
-      sendStatus('completed', 'Done');
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('archive-complete', {
-          success: true,
-          isFromJson: true,
           outputDir: targetDir,
-          batPaths: [batPath]
+          ...(batPath ? { batPaths: [batPath] } : {})
         });
       }
     } else {
       sendLog('Download was stopped by user.', 'warning');
-      sendStatus('idle', 'Stopped');
+      sendStatus('cancelled', 'Stopped');
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('archive-complete', { success: false, cancelled: true });
+      }
+    }
+  } catch (err) {
+    if (isFromJsonCancelled) {
+      sendLog('Download was stopped by user.', 'warning');
+      sendStatus('cancelled', 'Stopped');
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('archive-complete', { success: false, cancelled: true });
+      }
+    } else {
+      sendLog(`Error: ${err.message}`, 'error');
+      sendStatus('error', err.message);
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('archive-complete', { success: false });
       }
     }
-  } catch (err) {
-    sendLog(`Error: ${err.message}`, 'error');
-    sendStatus('error', err.message);
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('archive-complete', { success: false });
-    }
+  } finally {
+    fromJsonAbortController = null;
   }
 });
 

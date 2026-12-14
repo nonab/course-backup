@@ -193,6 +193,31 @@
               </span>
             </label>
           </div>
+
+          <!-- Local Whisper transcription sub-option (active when Transcripts is checked) -->
+          <div id="localTranscriptOptionWrapper" class="px-0.5 pt-0.5 flex items-center justify-between gap-2">
+            <label class="flex items-center gap-2 cursor-pointer select-none group min-w-0">
+              <input type="checkbox" id="localWhisperCheck"
+                class="w-3.5 h-3.5 rounded text-indigo-600 focus:ring-indigo-500 bg-slate-950 border-slate-700 transition-colors cursor-pointer shrink-0">
+              <span id="localWhisperLabel"
+                class="text-xs text-slate-400 group-hover:text-slate-300 transition-colors flex items-center gap-1.5 min-w-0">
+                <i data-lucide="mic"
+                  class="w-3.5 h-3.5 text-slate-500 group-hover:text-indigo-400 transition-colors shrink-0"></i>
+                <span class="truncate">Generate missing transcripts locally (.txt)</span>
+              </span>
+            </label>
+            <select id="whisperLangSelect" title="Whisper transcription language"
+              class="hidden bg-[#080c14] border border-slate-700 rounded px-1.5 py-0.5 text-[11px] text-slate-200 focus:outline-none focus:border-indigo-500 shrink-0 cursor-pointer">
+              <option value="pl" selected>PL</option>
+              <option value="auto">Auto</option>
+              <option value="en">EN</option>
+              <option value="de">DE</option>
+              <option value="es">ES</option>
+              <option value="fr">FR</option>
+              <option value="it">IT</option>
+              <option value="uk">UK</option>
+            </select>
+          </div>
         </div>
 
         <!-- Platform Scraping Section (Visible in 'json' and 'all' modes) -->
@@ -585,6 +610,9 @@
     const optMediaCheck = document.getElementById('optMediaCheck');
     const audioOnlyCheck = document.getElementById('audioOnlyCheck');
     const audioOnlyOptionWrapper = document.getElementById('audioOnlyOptionWrapper');
+    const localWhisperCheck = document.getElementById('localWhisperCheck');
+    const localTranscriptOptionWrapper = document.getElementById('localTranscriptOptionWrapper');
+    const whisperLangSelect = document.getElementById('whisperLangSelect');
 
     let currentSourceMode = 'url'; // 'url' | 'from-json'
     let jsonSampleUrl = null;
@@ -598,6 +626,18 @@
       if (audioOnlyOptionWrapper) {
         audioOnlyOptionWrapper.classList.toggle('opacity-40', !mediaOn);
       }
+
+      const transcriptsOn = optTranscriptsCheck && optTranscriptsCheck.checked;
+      if (localWhisperCheck) {
+        localWhisperCheck.disabled = !transcriptsOn;
+      }
+      if (localTranscriptOptionWrapper) {
+        localTranscriptOptionWrapper.classList.toggle('opacity-40', !transcriptsOn);
+      }
+      if (whisperLangSelect) {
+        const showLang = Boolean(transcriptsOn && localWhisperCheck && localWhisperCheck.checked);
+        whisperLangSelect.classList.toggle('hidden', !showLang);
+      }
     }
 
     function saveLayerPreferences() {
@@ -607,6 +647,10 @@
         localStorage.setItem('cp_optTranscripts', optTranscriptsCheck?.checked ? '1' : '0');
         localStorage.setItem('cp_optMedia', optMediaCheck?.checked ? '1' : '0');
         localStorage.setItem('cp_audioOnly', audioOnlyCheck?.checked ? '1' : '0');
+        localStorage.setItem('cp_localWhisper', localWhisperCheck?.checked ? '1' : '0');
+        if (whisperLangSelect) {
+          localStorage.setItem('cp_whisperLang', whisperLangSelect.value || 'pl');
+        }
       } catch (_) { }
     }
 
@@ -632,7 +676,7 @@
           btnLoadJsonHeader.classList.add('bg-indigo-600/30', 'border-indigo-400/60', 'text-white');
         }
         if (btnStartText) btnStartText.textContent = 'Start Download';
-        if (btnStartIcon) btnStartIcon.setAttribute('data-lucide', 'download');
+        setLucideIcon('btnStartIcon', 'download');
       } else {
         if (platformScrapeSection) platformScrapeSection.classList.remove('hidden');
         if (fromJsonSection) fromJsonSection.classList.add('hidden');
@@ -651,11 +695,11 @@
           btnLoadJsonHeader.classList.remove('bg-indigo-600/30', 'border-indigo-400/60', 'text-white');
         }
         if (btnStartText) btnStartText.textContent = 'Start Backup';
-        if (btnStartIcon) btnStartIcon.setAttribute('data-lucide', 'play');
+        setLucideIcon('btnStartIcon', 'play');
       }
 
       syncAudioOnlyState();
-      lucide.createIcons();
+      if (window.lucide) lucide.createIcons();
       updateCookiesDetection();
       validateForm();
     }
@@ -691,6 +735,20 @@
       audioOnlyCheck.addEventListener('change', () => {
         saveLayerPreferences();
         validateForm();
+      });
+    }
+
+    if (localWhisperCheck) {
+      localWhisperCheck.addEventListener('change', () => {
+        syncAudioOnlyState();
+        saveLayerPreferences();
+        validateForm();
+      });
+    }
+
+    if (whisperLangSelect) {
+      whisperLangSelect.addEventListener('change', () => {
+        saveLayerPreferences();
       });
     }
 
@@ -797,6 +855,42 @@
     }
 
     let isRunning = false;
+    let userCancelledRun = false;
+
+    const START_BTN_CLASSES = 'w-full py-2 bg-indigo-600 hover:bg-indigo-500 active:bg-indigo-700 disabled:bg-slate-800/80 disabled:text-slate-500 disabled:border-slate-800 text-white font-medium rounded-md text-xs transition-colors border border-indigo-500/40 flex items-center justify-center gap-1.5 cursor-pointer';
+    const STOP_BTN_CLASSES = 'w-full py-2 bg-rose-600 hover:bg-rose-500 active:bg-rose-700 disabled:bg-rose-900/60 disabled:text-rose-200/70 text-white font-medium rounded-md text-xs transition-colors border border-rose-500/50 flex items-center justify-center gap-1.5 cursor-pointer';
+
+    function setLucideIcon(elId, iconName, className = 'w-3.5 h-3.5') {
+      const existing = document.getElementById(elId);
+      if (!existing) return;
+      const replacement = document.createElement('i');
+      replacement.id = elId;
+      replacement.setAttribute('data-lucide', iconName);
+      replacement.className = className;
+      existing.replaceWith(replacement);
+    }
+
+    function setRunningState(running, customStopLabel = null) {
+      isRunning = !!running;
+      if (isRunning) {
+        userCancelledRun = false;
+        btnStart.className = STOP_BTN_CLASSES;
+        btnStart.disabled = false;
+        if (btnStartText) {
+          btnStartText.textContent = customStopLabel || (currentSourceMode === 'from-json' ? 'Stop Download' : 'Stop Backup');
+        }
+        setLucideIcon('btnStartIcon', 'square');
+      } else {
+        userCancelledRun = false;
+        btnStart.className = START_BTN_CLASSES;
+        if (btnStartText) {
+          btnStartText.textContent = currentSourceMode === 'from-json' ? 'Start Download' : 'Start Backup';
+        }
+        setLucideIcon('btnStartIcon', currentSourceMode === 'from-json' ? 'download' : 'play');
+      }
+      if (window.lucide) lucide.createIcons();
+      validateForm();
+    }
 
     // Prompt submit helpers
     function submitPromptInput() {
@@ -815,8 +909,7 @@
       window.api.cancelArchive();
       promptModal.classList.add('hidden');
       modalPromptInput.value = '';
-      isRunning = false;
-      validateForm();
+      setRunningState(false);
       updateStatusUI('cancelled');
       log('Backup process cancelled by user.', 'error');
     });
@@ -1005,6 +1098,7 @@
         if (optTranscriptsCheck) optTranscriptsCheck.checked = localStorage.getItem('cp_optTranscripts') === '1';
         if (optMediaCheck) optMediaCheck.checked = localStorage.getItem('cp_optMedia') === '1';
         if (audioOnlyCheck) audioOnlyCheck.checked = localStorage.getItem('cp_audioOnly') === '1';
+        if (localWhisperCheck) localWhisperCheck.checked = localStorage.getItem('cp_localWhisper') === '1';
       } else if (savedArchiveMode === 'all') {
         urlStructureChecked = true;
         if (optStructureCheck) optStructureCheck.checked = true;
@@ -1017,6 +1111,11 @@
         if (optDownloadsCheck) optDownloadsCheck.checked = false;
         if (optTranscriptsCheck) optTranscriptsCheck.checked = false;
         if (optMediaCheck) optMediaCheck.checked = false;
+      }
+
+      if (whisperLangSelect) {
+        const savedLang = localStorage.getItem('cp_whisperLang') || 'pl';
+        whisperLangSelect.value = Array.from(whisperLangSelect.options).some(o => o.value === savedLang) ? savedLang : 'pl';
       }
 
       applySourceMode('url');
@@ -1051,6 +1150,9 @@
 
     // Enable/Disable Start button based on validation
     function validateForm() {
+      if (isRunning) {
+        return;
+      }
       const mode = getSelectedMode();
       const isEulaOk = eulaCheck.checked;
       const anyActionSelected = !!(
@@ -1265,11 +1367,14 @@
       consoleLog.innerHTML = '<div class="text-slate-500">// Console logs cleared.</div>';
     });
 
-    async function ensureRequiredDependencies(needsFfmpeg = true) {
+    async function ensureRequiredDependencies(options = true) {
+      const needsFfmpeg = typeof options === 'object' ? !!options.needsFfmpeg : !!options;
+      const needsWhisper = typeof options === 'object' ? !!options.needsWhisper : false;
       try {
         const deps = await window.api.checkDependencies();
-        const depsOk = needsFfmpeg ? deps.allOk : deps.ytdlp.found;
-        if (!depsOk) {
+        const mediaOk = needsFfmpeg ? deps.allOk : deps.ytdlp.found;
+        const whisperOk = !needsWhisper || Boolean(deps.whisper?.found && deps.whisperModel?.found);
+        if (!mediaOk || !whisperOk) {
           updateStatusUI('error', 'Missing dependencies');
           if (!deps.ytdlp.found && (needsFfmpeg && !deps.ffmpeg.found)) {
             log('Missing dependencies: "yt-dlp" and "ffmpeg" are required to download course videos and audio.', 'error');
@@ -1281,6 +1386,14 @@
             log('Missing dependency: "ffmpeg" is required for stream muxing (e.g. Vimeo/HLS) and audio extraction.', 'error');
             log('Install: Run "winget install Gyan.FFmpeg" (restart app after), or place ffmpeg.exe into bin/ folder.', 'warning');
           }
+          if (needsWhisper && !deps.whisper?.found) {
+            log('Missing dependency: "whisper-cli.exe" (whisper.cpp) is required for local transcript generation.', 'error');
+            log('Install (AMD/Intel/NVIDIA Vulkan + CPU): https://github.com/nonab/whisper-vulkan-windows/releases/latest (or NVIDIA CUDA: https://github.com/ggml-org/whisper.cpp/releases/latest). Extract into bin/whisper/ or C:\\soft\\whisper\\.', 'warning');
+          }
+          if (needsWhisper && !deps.whisperModel?.found) {
+            log('Missing Whisper model: No GGML model file (ggml-*.bin) found.', 'error');
+            log('Install: Download ggml-small-q5_1.bin (or ggml-small.bin) from https://huggingface.co/ggerganov/whisper.cpp/tree/main into bin/whisper/ or C:\\soft\\whisper\\.', 'warning');
+          }
           return false;
         }
       } catch (e) {
@@ -1289,9 +1402,17 @@
       return true;
     }
 
-    // Start process
+    // Start / Stop process button
     btnStart.addEventListener('click', async () => {
-      if (isRunning) return;
+      if (isRunning) {
+        userCancelledRun = true;
+        btnStart.disabled = true;
+        if (btnStartText) btnStartText.textContent = 'Stopping...';
+        updateStatusUI('cancelled', 'Stopping...');
+        log('Stopping active tasks and terminating background downloaders...', 'warning');
+        window.api.cancelArchive();
+        return;
+      }
 
       const mode = getSelectedMode();
       const includeStructure = optStructureCheck ? optStructureCheck.checked : true;
@@ -1299,10 +1420,15 @@
       const includeTranscripts = optTranscriptsCheck ? optTranscriptsCheck.checked : false;
       const includeMedia = optMediaCheck ? optMediaCheck.checked : false;
       const isAudioOnly = includeMedia && audioOnlyCheck ? audioOnlyCheck.checked : false;
+      const localWhisper = includeTranscripts && localWhisperCheck ? localWhisperCheck.checked : false;
+      const whisperLang = whisperLangSelect ? (whisperLangSelect.value || 'pl') : 'pl';
 
       // Check dependencies only when transcripts or media are requested
       if (includeTranscripts || includeMedia) {
-        const depsOk = await ensureRequiredDependencies(includeMedia);
+        const depsOk = await ensureRequiredDependencies({
+          needsFfmpeg: includeMedia || localWhisper,
+          needsWhisper: localWhisper
+        });
         if (!depsOk) return;
       }
 
@@ -1311,8 +1437,7 @@
       progressBar.style.width = '0%';
       progressPercent.textContent = '0%';
 
-      isRunning = true;
-      btnStart.disabled = true;
+      setRunningState(true, mode === 'from-json' ? 'Stop Download' : 'Stop Backup');
 
       const effectiveCookies = cookiesPathInput.value.trim() || autoDetectedCookiePath || '';
       saveLayerPreferences();
@@ -1326,7 +1451,9 @@
           includeDownloads,
           includeTranscripts,
           includeMedia,
-          audioOnly: isAudioOnly
+          audioOnly: isAudioOnly,
+          localWhisper,
+          whisperLang
         });
         return;
       }
@@ -1357,6 +1484,8 @@
         includeTranscripts,
         includeMedia,
         audioOnly: isAudioOnly,
+        localWhisper,
+        whisperLang,
         headless: headfulCheck ? !headfulCheck.checked : true
       };
 
@@ -1379,9 +1508,12 @@
     });
 
     window.api.onComplete((status) => {
-      isRunning = false;
-      validateForm();
+      setRunningState(false);
       promptModal.classList.add('hidden');
+      if (status && status.cancelled) {
+        updateStatusUI('cancelled', 'Stopped');
+        return;
+      }
       updateStatusUI(status.success ? 'completed' : 'error');
       if (status.success) {
         if (status.isFromJson) {
@@ -1390,9 +1522,11 @@
 
         const batPaths = status.batPaths || (status.batPath ? [status.batPath] : []);
         const courses = Array.isArray(status.courses) ? status.courses : [];
+        const hasWhisperTask = !!(status.includeTranscripts && status.localWhisper && courses.length > 0);
+        const whisperLang = (status.whisperLang || 'pl').toLowerCase();
 
-        // Show download modal if there are actually video batch files to download
-        if (status.hasBatch && batPaths.length > 0) {
+        // Show download modal if there are batch scripts or local Whisper transcription tasks
+        if ((status.hasBatch && batPaths.length > 0) || hasWhisperTask) {
           const completeModal = document.getElementById('completeModal');
           const completeOutputDir = document.getElementById('completeOutputDir');
           const completeCoursesList = document.getElementById('completeCoursesList');
@@ -1417,42 +1551,100 @@
 
             if (completeBatchInfo) completeBatchInfo.classList.remove('hidden');
             if (completeBatchText) {
+              const whisperBadge = hasWhisperTask ? `Whisper (.txt, ${whisperLang.toUpperCase()})` : '';
               if (batPaths.length === 1) {
-                completeBatchText.textContent = batPaths[0].split(/[\\/]/).pop();
+                const batName = batPaths[0].split(/[\\/]/).pop();
+                completeBatchText.textContent = whisperBadge ? `${batName} + ${whisperBadge}` : batName;
+              } else if (batPaths.length > 1) {
+                const batsLabel = `${batPaths.length} scripts (${batPaths.map(b => b.split(/[\\/]/).pop()).join(', ')})`;
+                completeBatchText.textContent = whisperBadge ? `${batsLabel} + ${whisperBadge}` : batsLabel;
               } else {
-                completeBatchText.textContent = `${batPaths.length} scripts (${batPaths.map(b => b.split(/[\\/]/).pop()).join(', ')})`;
+                completeBatchText.textContent = `${whisperBadge} for ${courses.length} course(s)`;
               }
             }
             if (btnCompleteRunDownload) {
               btnCompleteRunDownload.classList.remove('hidden');
               btnCompleteRunDownload.onclick = async () => {
-                const needsFfmpeg = batPaths.some(b => !/_subs\.bat$/i.test(b));
-                const depsOk = await ensureRequiredDependencies(needsFfmpeg);
+                const needsFfmpeg = hasWhisperTask || batPaths.some(b => !/_subs\.bat$/i.test(b));
+                const depsOk = await ensureRequiredDependencies({ needsFfmpeg, needsWhisper: hasWhisperTask });
                 if (!depsOk) {
                   completeModal.classList.add('hidden');
                   return;
                 }
 
                 completeModal.classList.add('hidden');
-                for (let i = 0; i < batPaths.length; i++) {
-                  const currentBat = batPaths[i];
-                  const batName = currentBat.split(/[\\/]/).pop();
-                  log(`Starting in-app download [${i + 1}/${batPaths.length}]: ${batName}`, 'info');
-                  updateStatusUI('downloading', `Downloading [${i + 1}/${batPaths.length}]...`);
-                  progressBar.style.width = '0%';
-                  progressPercent.textContent = '0%';
-                  try {
-                    await window.api.runBatchDownload(currentBat);
-                  } catch (e) {
-                    log(`Batch download notice for ${batName}: ${e.message}`, 'error');
+                setRunningState(true, 'Stop Download');
+                let aborted = false;
+                try {
+                  for (let i = 0; i < batPaths.length; i++) {
+                    if (userCancelledRun) {
+                      aborted = true;
+                      break;
+                    }
+                    const currentBat = batPaths[i];
+                    const batName = currentBat.split(/[\\/]/).pop();
+                    log(`Starting in-app download [${i + 1}/${batPaths.length}]: ${batName}`, 'info');
+                    updateStatusUI('downloading', `Downloading [${i + 1}/${batPaths.length}]...`);
+                    progressBar.style.width = '0%';
+                    progressPercent.textContent = '0%';
+                    try {
+                      const batchRes = await window.api.runBatchDownload(currentBat);
+                      if (batchRes === false || userCancelledRun) {
+                        aborted = true;
+                        break;
+                      }
+                    } catch (e) {
+                      if (userCancelledRun) {
+                        aborted = true;
+                        break;
+                      }
+                      log(`Batch download notice for ${batName}: ${e.message}`, 'error');
+                    }
                   }
+
+                  if (hasWhisperTask && !aborted && !userCancelledRun) {
+                    for (let i = 0; i < courses.length; i++) {
+                      if (userCancelledRun) {
+                        aborted = true;
+                        break;
+                      }
+                      const c = courses[i];
+                      if (!c || !c.jsonPath) continue;
+                      log(`Checking missing transcripts for Whisper [${i + 1}/${courses.length}]: ${c.name}`, 'info');
+                      try {
+                        const res = await window.api.runLocalTranscription({
+                          jsonPath: c.jsonPath,
+                          courseDir: c.courseDir,
+                          lang: whisperLang
+                        });
+                        if (res?.cancelled || userCancelledRun) {
+                          aborted = true;
+                          break;
+                        }
+                      } catch (e) {
+                        if (userCancelledRun) {
+                          aborted = true;
+                          break;
+                        }
+                        log(`Local transcription error for ${c.name}: ${e.message}`, 'error');
+                      }
+                    }
+                  }
+
+                  if (aborted || userCancelledRun) {
+                    updateStatusUI('cancelled', 'Stopped');
+                    log('Download was stopped by user.', 'warning');
+                  } else {
+                    if (batPaths.length > 1) {
+                      log(`All ${batPaths.length} download scripts completed!`, 'success');
+                    }
+                    updateStatusUI('completed', 'Done');
+                    progressBar.style.width = '100%';
+                    progressPercent.textContent = '100%';
+                  }
+                } finally {
+                  setRunningState(false);
                 }
-                if (batPaths.length > 1) {
-                  log(`All ${batPaths.length} download scripts completed!`, 'success');
-                }
-                updateStatusUI('completed', 'Done');
-                progressBar.style.width = '100%';
-                progressPercent.textContent = '100%';
               };
             }
 

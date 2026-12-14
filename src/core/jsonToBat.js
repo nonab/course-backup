@@ -616,13 +616,17 @@ const processJsonFile = async (inputFileName, displayName = null, options = {}) 
                 const wistiaId = extractWistiaId(videoUrl, cleanVideoUrls.length === 1 ? jsonUrl : null);
 
                 if (audioOnly) {
-                    // Audio-only commands using yt-dlp to extract and convert directly to MP3
+                    // Audio-only commands using yt-dlp to extract and convert directly to MP3.
+                    // Prefer Wistia iframe URL when wistiaId is known so yt-dlp picks lightweight 224p instead of full 1080p MP4.
                     const refererFlag = batchReferer.length ? ` --referer "${batchReferer}"` : '';
                     let extraFlags = '';
                     if (subtitles && (videoUrl.includes('vimeo.com') || videoUrl.includes('youtube.com') || videoUrl.includes('youtu.be'))) {
                         extraFlags += buildSubtitleFlags({ subtitles, subtitlesOnly: false, subLangs, subFormat });
                     }
-                    command = `yt-dlp --newline --no-warnings --no-update --progress --console-title -f "ba/b[height<=480]/b" -x --audio-format mp3 --postprocessor-args "ExtractAudio:-stats"${refererFlag}${extraFlags} "${batchUrl}" -o "${fileTitle}.${mediaExt}" -N 4`;
+                    const audioTargetUrl = wistiaId
+                        ? `https://fast.wistia.net/embed/iframe/${wistiaId}`
+                        : batchUrl;
+                    command = `yt-dlp --newline --no-warnings --no-update --progress --console-title -f "ba/w/b[height<=480]/b" -x --audio-format mp3 --postprocessor-args "ExtractAudio:-stats"${refererFlag}${extraFlags} "${audioTargetUrl}" -o "${fileTitle}.${mediaExt}" -N 4`;
                 } else {
                     // Video commands
                     if (videoUrl.includes('youtube')) {
@@ -673,21 +677,28 @@ const processJsonFile = async (inputFileName, displayName = null, options = {}) 
                     });
                 }
             }
-        } else if (jsonUrl && subtitles) {
+        } else if (jsonUrl && (subtitles || audioOnly)) {
             const wistiaId = extractWistiaId(null, jsonUrl);
             if (wistiaId) {
                 const fileTitle = sanitizeFileName(title);
                 const batchReferer = (lesson.referer || referer || '').replace(/%/g, '%%');
-                transcriptFilesSaved += await appendWistiaSubtitles({
-                    wistiaId,
-                    fileTitle,
-                    batchReferer,
-                    targetDir,
-                    subLangs,
-                    subFormat,
-                    wistiaCache,
-                    mediaCommands
-                });
+                if (audioOnly) {
+                    const refererFlag = batchReferer.length ? ` --referer "${batchReferer}"` : '';
+                    mediaCommands.push(formatBackupItemEcho(`${fileTitle}.${mediaExt}`));
+                    mediaCommands.push(`yt-dlp --newline --no-warnings --no-update --progress --console-title -f "ba/w/b[height<=480]/b" -x --audio-format mp3 --postprocessor-args "ExtractAudio:-stats"${refererFlag} "https://fast.wistia.net/embed/iframe/${wistiaId}" -o "${fileTitle}.${mediaExt}" -N 4`);
+                }
+                if (subtitles) {
+                    transcriptFilesSaved += await appendWistiaSubtitles({
+                        wistiaId,
+                        fileTitle,
+                        batchReferer,
+                        targetDir,
+                        subLangs,
+                        subFormat,
+                        wistiaCache,
+                        mediaCommands
+                    });
+                }
             }
         }
     };

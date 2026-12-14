@@ -17,6 +17,9 @@ cookies.json
 *cookies*.json
 .env
 
+# Private / Pro platform plugins (excluded from public repo)
+platformPro*
+
 # Download fragments & batch files
 *.bat
 *.part

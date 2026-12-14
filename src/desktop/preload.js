@@ -25,6 +25,7 @@ contextBridge.exposeInMainWorld('api', {
   cancelBatchDownload: () => ipcRenderer.invoke('cancel-batch-download'),
   openPath: (targetPath) => ipcRenderer.invoke('open-path', targetPath),
   runBatchDownload: (batPath) => ipcRenderer.invoke('run-batch-download', batPath),
+  runLocalTranscription: (opts) => ipcRenderer.invoke('run-local-transcription', opts),
   removeListeners: () => {
     ipcRenderer.removeAllListeners('archive-log');
     ipcRenderer.removeAllListeners('archive-progress');

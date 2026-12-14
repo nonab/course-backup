@@ -102,7 +102,8 @@ function getCourseInfo(course, baseUrl) {
         courseName = slugFromUrl.replace(/[-_]/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
     }
 
-    let courseSlug = sanitizeFilename(courseName);
+    const cleanNameForSlug = courseName.replace(/\s*\[off\]\s*$/i, '').trim();
+    let courseSlug = sanitizeFilename(cleanNameForSlug);
     if (!courseSlug || ['courses', 'course', 'products'].includes(courseSlug.toLowerCase())) {
         courseSlug = sanitizeFilename(slugFromUrl);
     }
@@ -135,6 +136,8 @@ class CourseBackupEngine extends EventEmitter {
             : (this.mode === 'all' || this.mode.includes('bat') || this.mode.includes('download'));
         this.headless = options.headless !== undefined ? !!options.headless : true;
         this.isAudioOnly = !!options.isAudioOnly;
+        this.localWhisper = !!options.localWhisper;
+        this.whisperLang = options.whisperLang ? String(options.whisperLang).trim() : 'pl';
         this.crss = options.crss || null;
         this.includeExtensions = options.includeExtensions || [];
         this.excludeExtensions = options.excludeExtensions || [];
@@ -146,6 +149,7 @@ class CourseBackupEngine extends EventEmitter {
         this.selectionResolver = null;
         this.onLessonHook = null;
         this.tempProfileDir = null;
+        this.abortController = null;
     }
 
     cleanUpTempProfile() {
@@ -256,6 +260,20 @@ class CourseBackupEngine extends EventEmitter {
         this.updateStatus('cancelled', 'Cancelling process...');
         this.log('Cancellation requested by user.', 'warning');
 
+        if (this.abortController) {
+            try {
+                this.abortController.abort();
+            } catch (_) { }
+        }
+
+        if (this.selectionResolver) {
+            try {
+                const resolveSel = this.selectionResolver;
+                this.selectionResolver = null;
+                resolveSel([]);
+            } catch (_) { }
+        }
+
         if (this.activeProcess) {
             try {
                 const { killProcessTree } = require('./downloader');
@@ -287,7 +305,7 @@ class CourseBackupEngine extends EventEmitter {
         }
 
         this.cleanUpTempProfile();
-        this.updateStatus('idle', 'Process cancelled.');
+        this.updateStatus('cancelled', 'Process stopped.');
         this.emit('cancelled');
     }
 
@@ -301,6 +319,7 @@ class CourseBackupEngine extends EventEmitter {
         }
 
         this.isCancelled = false;
+        this.abortController = new AbortController();
         this.updateStatus('scraping', 'Initializing browser...');
         this.log(`Starting migration session for: ${this.url}`, 'info');
 
@@ -639,11 +658,19 @@ class CourseBackupEngine extends EventEmitter {
 
                 // Scrape lesson details with progress hook
                 this.onLessonHook = updateLessonProgress;
+                this.page._isBackupCancelled = () => this.isCancelled;
+                this.page._abortSignal = this.abortController ? this.abortController.signal : null;
                 try {
                     structure = await platformFunctions.scrapLessonData(this.page, structure, savePath, updateLessonProgress);
                 } finally {
                     this.onLessonHook = null;
+                    if (this.page && !this.page.isClosed()) {
+                        this.page._isBackupCancelled = null;
+                        this.page._abortSignal = null;
+                    }
                 }
+
+                if (this.isCancelled) return;
 
                 // Save JSON
                 const savedFile = this.saveJson(structure, courseSlug, platformDir);
@@ -676,6 +703,7 @@ class CourseBackupEngine extends EventEmitter {
                             for (const mod in modules) {
                                 if (Array.isArray(modules[mod])) {
                                     for (const lesson of modules[mod]) {
+                                        if (this.isCancelled) break;
                                         if (!lesson) continue;
 
                                         if (this.includeDownloads) {
@@ -695,6 +723,7 @@ class CourseBackupEngine extends EventEmitter {
                                                 : (Array.isArray(lesson.attachments) ? lesson.attachments : []);
                                             if (attachmentList.length > 0) {
                                                 for (const item of attachmentList) {
+                                                    if (this.isCancelled) break;
                                                     const fileUrl = typeof item === 'object' ? (item.href || item.url) : item;
                                                     const fileName = typeof item === 'object' ? (item.text || item.name) : '';
                                                     if (fileUrl) {
@@ -705,10 +734,12 @@ class CourseBackupEngine extends EventEmitter {
                                                                 cookies: cookieHeader,
                                                                 referer: lesson.url || this.page?.url?.() || '',
                                                                 userAgent,
-                                                                page: this.page
+                                                                page: this.page,
+                                                                signal: this.abortController ? this.abortController.signal : undefined
                                                             });
                                                             this.log(`Downloaded material: ${displayName}`, 'success');
                                                         } catch (e) {
+                                                            if (this.isCancelled) break;
                                                             this.log(`Notice: Could not download material "${fileName}": ${e.message}`, 'warning');
                                                         }
                                                     }
@@ -717,9 +748,10 @@ class CourseBackupEngine extends EventEmitter {
                                         }
 
                                         // 3. Inspect video URLs for expiring tokens vs durable streams
-                                        if (this.includeMedia) {
+                                        if (this.includeMedia && !this.isCancelled) {
                                             const videoUrls = Array.isArray(lesson['video url(s)']) ? lesson['video url(s)'] : [];
                                             for (const vUrl of videoUrls) {
+                                                if (this.isCancelled) break;
                                                 const insp = inspectVideoUrl(vUrl);
                                                 if (insp.hasExpiringToken) {
                                                     hasExpiringVideos = true;
@@ -750,6 +782,7 @@ class CourseBackupEngine extends EventEmitter {
 
                 // Generate batch files for durable streams, transcripts, or deferred downloads
                 let lastBatPath = null;
+                if (this.isCancelled) return;
                 if (this.includeMedia || this.includeTranscripts) {
                     const subsOnly = this.includeTranscripts && !this.includeMedia;
                     const batResult = subsOnly
@@ -786,6 +819,8 @@ class CourseBackupEngine extends EventEmitter {
                 this.updateProgress(Math.round(((i + 1) / selectedCourses.length) * 100));
             }
 
+            if (this.isCancelled) return;
+
             this.updateProgress(100);
             this.updateStatus('completed', 'Migration export completed successfully!');
             this.log('\nAll selected courses processed successfully!', 'success');
@@ -798,10 +833,16 @@ class CourseBackupEngine extends EventEmitter {
                 courses: processedCourses,
                 batPath: primaryBat,
                 batPaths: allBatPaths,
-                hasBatch: allBatPaths.length > 0
+                hasBatch: allBatPaths.length > 0,
+                includeTranscripts: this.includeTranscripts,
+                localWhisper: this.localWhisper,
+                whisperLang: this.whisperLang
             });
 
         } catch (error) {
+            if (this.isCancelled) {
+                return;
+            }
             const isUnknownPlatform = !!error.isUnknownPlatform || (error.message && error.message.includes('No matching platform adapter'));
             if (!isUnknownPlatform) {
                 this.log(`Error during migration: ${error.message}`, 'error');
