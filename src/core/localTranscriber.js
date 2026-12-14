@@ -95,6 +95,13 @@ async function findWhisperDependencies(overrides = {}) {
                 'C:\\soft\\whisper\\main.exe',
                 'C:\\soft\\whisper-cli.exe'
             );
+        } else {
+            const home = os.homedir();
+            binaryCandidates.push(
+                path.join(home, '.local', 'share', 'whisper', 'whisper-cli'),
+                path.join(home, 'whisper', 'whisper-cli'),
+                '/usr/local/share/whisper/whisper-cli'
+            );
         }
 
         for (const candidate of binaryCandidates) {
@@ -140,6 +147,13 @@ async function findWhisperDependencies(overrides = {}) {
         }
         if (isWin) {
             modelDirs.push('C:\\soft\\whisper', 'C:\\soft\\whisper\\models', 'C:\\soft');
+        } else {
+            const home = os.homedir();
+            modelDirs.push(
+                path.join(home, 'whisper'),
+                path.join(home, '.local', 'share', 'whisper'),
+                '/usr/local/share/whisper'
+            );
         }
 
         const discoveredModels = [];
@@ -171,10 +185,23 @@ async function findWhisperDependencies(overrides = {}) {
     };
 }
 
-function hasExistingTranscript(dirFiles, targetDir, fileTitle) {
-    const pattern = new RegExp(`^${escapeRegExp(fileTitle)}(?:\\.[^.]+)?\\.(?:${TRANSCRIPT_EXTS.join('|')})$`, 'i');
+function isMismatchedAutogenSub(suffix, targetLang) {
+    const cleanTarget = String(targetLang || '').trim().toLowerCase();
+    if (!cleanTarget || cleanTarget === 'auto') return false;
+    if (!/(?:-|_)autogen\.(?:vtt|srt)$/i.test(suffix)) return false;
+
+    const m = suffix.match(/(?:^|\.)([a-z]{2,3})(?:-[^.]+)?(?:-|_)autogen\.(?:vtt|srt)$/i);
+    if (!m) return false;
+    const subLang = m[1].toLowerCase();
+    return subLang !== cleanTarget;
+}
+
+function hasExistingTranscript(dirFiles, targetDir, fileTitle, lang = 'auto') {
+    const pattern = new RegExp(`^${escapeRegExp(fileTitle)}(\\.[^/\\\\]+)?\\.(?:${TRANSCRIPT_EXTS.join('|')})$`, 'i');
     for (const file of dirFiles) {
         if (!pattern.test(file)) continue;
+        const suffix = file.slice(fileTitle.length);
+        if (isMismatchedAutogenSub(suffix, lang)) continue;
         try {
             const stats = fs.statSync(path.join(targetDir, file));
             if (stats.isFile() && stats.size > 0) {
@@ -210,7 +237,8 @@ function findExistingMediaFile(targetDir, fileTitle) {
  * Inspects a course JSON manifest against the course output directory to find
  * video lessons that do not yet have any .vtt, .srt, or .txt transcript on disk.
  */
-function auditMissingTranscripts(jsonPath, targetDir) {
+function auditMissingTranscripts(jsonPath, targetDir, options = {}) {
+    const lang = (options && options.lang) ? String(options.lang).trim() : 'auto';
     if (!jsonPath || !fs.existsSync(jsonPath)) {
         return { totalVideoItems: 0, existingCount: 0, missingItems: [] };
     }
@@ -235,7 +263,7 @@ function auditMissingTranscripts(jsonPath, targetDir) {
         seenOutPaths.add(outTxtPath);
 
         totalVideoItems++;
-        if (hasExistingTranscript(dirFiles, targetDir, fileTitle)) {
+        if (hasExistingTranscript(dirFiles, targetDir, fileTitle, lang)) {
             existingCount++;
             return;
         }
@@ -396,7 +424,7 @@ async function runLocalTranscription(jsonPath, targetDir, options = {}) {
     const lang = (options.lang || 'pl').trim() || 'pl';
     const signal = options.signal || null;
 
-    const audit = auditMissingTranscripts(jsonPath, targetDir);
+    const audit = auditMissingTranscripts(jsonPath, targetDir, { lang });
     if (audit.totalVideoItems === 0) {
         onLog('[Whisper] No video lessons found in course manifest.', 'info');
         return { generated: 0, failed: 0, skippedExisting: 0, totalMissing: 0 };
@@ -439,7 +467,9 @@ async function runLocalTranscription(jsonPath, targetDir, options = {}) {
     fs.mkdirSync(tmpDir, { recursive: true });
 
     const total = audit.missingItems.length;
-    const hasVulkanBackend = fs.existsSync(path.join(path.dirname(whisperDeps.binary.path), 'ggml-vulkan.dll'));
+    const whisperBinDir = path.dirname(whisperDeps.binary.path);
+    const hasVulkanBackend = ['ggml-vulkan.dll', 'libggml-vulkan.so', 'ggml-vulkan.so']
+        .some(name => fs.existsSync(path.join(whisperBinDir, name)));
     const fallbackChain = hasVulkanBackend ? ['default', 'no-coopmat', 'cpu'] : ['default', 'cpu'];
     let preferredMode = 'default';
 
@@ -448,6 +478,16 @@ async function runLocalTranscription(jsonPath, targetDir, options = {}) {
 
     let generated = 0;
     let failed = 0;
+
+    const buildSpawnEnv = (extra = {}) => {
+        const baseEnv = { ...process.env, ...extra };
+        if (process.platform !== 'win32' && path.isAbsolute(whisperBinDir)) {
+            baseEnv.LD_LIBRARY_PATH = baseEnv.LD_LIBRARY_PATH
+                ? `${whisperBinDir}:${baseEnv.LD_LIBRARY_PATH}`
+                : whisperBinDir;
+        }
+        return baseEnv;
+    };
 
     const invokeWhisper = async (baseArgs, outTxtFiles, itemLabel) => {
         const startIdx = Math.max(0, fallbackChain.indexOf(preferredMode));
@@ -458,8 +498,8 @@ async function runLocalTranscription(jsonPath, targetDir, options = {}) {
 
             const args = mode === 'cpu' ? [...baseArgs, '-ng'] : baseArgs;
             const env = mode === 'no-coopmat'
-                ? { ...process.env, GGML_VK_DISABLE_COOPMAT: '1' }
-                : undefined;
+                ? buildSpawnEnv({ GGML_VK_DISABLE_COOPMAT: '1' })
+                : (process.platform !== 'win32' ? buildSpawnEnv() : undefined);
 
             try {
                 await runProcess(whisperDeps.binary.path, args, { cwd: tmpDir, env, signal });
