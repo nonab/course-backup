@@ -136,8 +136,142 @@ function getCookiesDir(baseDir = process.cwd()) {
     return dir;
 }
 
+/**
+ * Collect sample HTTP(S) URLs from a parsed course manifest JSON.
+ * @param {object} jsonData
+ * @param {number} [maxUrls=15]
+ * @returns {string[]}
+ */
+function extractSampleUrlsFromJson(jsonData, maxUrls = 15) {
+    const urls = [];
+    if (!jsonData || typeof jsonData !== 'object') return urls;
+
+    for (const cName of Object.keys(jsonData)) {
+        const modules = jsonData[cName];
+        if (!modules || typeof modules !== 'object') continue;
+        for (const mName of Object.keys(modules)) {
+            const lessons = modules[mName];
+            if (!Array.isArray(lessons)) continue;
+            for (const lesson of lessons) {
+                if (!lesson || typeof lesson !== 'object') continue;
+                const candidates = [lesson.url, lesson.referer];
+                for (const list of [lesson.downloads, lesson.attachments]) {
+                    if (Array.isArray(list)) {
+                        for (const item of list) {
+                            candidates.push(typeof item === 'object' ? (item.href || item.url) : item);
+                        }
+                    }
+                }
+                for (const c of candidates) {
+                    if (typeof c === 'string' && /^https?:\/\//i.test(c.trim())) {
+                        urls.push(c.trim());
+                        if (urls.length >= maxUrls) return urls;
+                    }
+                }
+            }
+        }
+    }
+    return urls;
+}
+
+/**
+ * Detect matching cookies JSON file for URLs contained inside a course manifest.
+ * @param {object} jsonData
+ * @param {string} [baseDir=process.cwd()]
+ * @returns {{ cookiesPath: string|null, sampleUrl: string|null }}
+ */
+function findCookieFileForJson(jsonData, baseDir = process.cwd()) {
+    const sampleUrls = extractSampleUrlsFromJson(jsonData);
+    let genericMatch = null;
+    let genericSample = null;
+
+    for (const url of sampleUrls) {
+        const found = findCookieFile(url, '', baseDir);
+        if (!found) continue;
+        if (path.basename(found).toLowerCase() === 'cookies.json') {
+            if (!genericMatch) {
+                genericMatch = found;
+                genericSample = url;
+            }
+            continue;
+        }
+        return { cookiesPath: found, sampleUrl: url };
+    }
+
+    return {
+        cookiesPath: genericMatch,
+        sampleUrl: genericSample || sampleUrls[0] || null
+    };
+}
+
+/**
+ * Load cookies array from a JSON file (supports raw array or { cookies: [...] }).
+ * @param {string} cookiesPath
+ * @returns {Array<object>}
+ */
+function loadCookiesArray(cookiesPath) {
+    if (!cookiesPath || !fs.existsSync(cookiesPath)) return [];
+    try {
+        const raw = JSON.parse(fs.readFileSync(cookiesPath, 'utf8'));
+        const arr = Array.isArray(raw) ? raw : (Array.isArray(raw?.cookies) ? raw.cookies : []);
+        return arr.filter(c => c && c.name && c.value !== undefined);
+    } catch (e) {
+        return [];
+    }
+}
+
+/**
+ * Build an HTTP Cookie header string for a target URL from a cookies file path or parsed array.
+ * @param {string|Array<object>} cookiesInput
+ * @param {string} targetUrl
+ * @returns {string}
+ */
+function buildCookieHeaderForUrl(cookiesInput, targetUrl) {
+    const cookies = Array.isArray(cookiesInput)
+        ? cookiesInput
+        : loadCookiesArray(cookiesInput);
+    if (!cookies.length) return '';
+
+    let hostname = '';
+    let pathname = '/';
+    try {
+        const parsed = new URL(targetUrl);
+        hostname = parsed.hostname.toLowerCase();
+        pathname = parsed.pathname || '/';
+    } catch (e) {
+        return '';
+    }
+
+    const nowSec = Date.now() / 1000;
+    const matched = [];
+    for (const c of cookies) {
+        if (!c || !c.name || c.value === undefined) continue;
+        if (typeof c.expirationDate === 'number' && c.expirationDate > 0 && c.expirationDate < nowSec) {
+            continue;
+        }
+        if (typeof c.expires === 'number' && c.expires > 0 && c.expires < nowSec) {
+            continue;
+        }
+        if (c.domain) {
+            const cookieDomain = String(c.domain).trim().toLowerCase().replace(/^\./, '');
+            if (hostname !== cookieDomain && !hostname.endsWith(`.${cookieDomain}`)) {
+                continue;
+            }
+        }
+        if (c.path && !pathname.startsWith(c.path)) {
+            continue;
+        }
+        matched.push(`${c.name}=${c.value}`);
+    }
+    return matched.join('; ');
+}
+
 module.exports = {
     findCookieFile,
     getCookiesDir,
-    extractDomains
+    extractDomains,
+    extractSampleUrlsFromJson,
+    findCookieFileForJson,
+    loadCookiesArray,
+    buildCookieHeaderForUrl
 };

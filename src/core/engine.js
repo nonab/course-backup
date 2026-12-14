@@ -8,6 +8,7 @@ const readline = require('readline');
 const { spawn } = require('child_process');
 const platforms = require('../platforms');
 const jsonToBat = require('./jsonToBat');
+const jsonToTranscripts = require('./jsonToTranscripts');
 const { inspectVideoUrl } = require('./extractors');
 const { saveLessonHtml, downloadMaterial, downloadVideoInline } = require('./downloader');
 const { loginWordPress } = require('./wordpressAuth');
@@ -105,6 +106,16 @@ class CourseBackupEngine extends EventEmitter {
         this.cookiesPath = options.cookiesPath || null;
         this.outputDir = options.outputDir || path.resolve(process.cwd(), 'output');
         this.mode = options.mode || 'json';
+        this.includeStructure = options.includeStructure !== undefined ? !!options.includeStructure : true;
+        this.includeDownloads = options.includeDownloads !== undefined
+            ? !!options.includeDownloads
+            : (this.mode === 'all' || this.mode === 'files' || this.mode.includes('download'));
+        this.includeTranscripts = options.includeTranscripts !== undefined
+            ? !!options.includeTranscripts
+            : (this.mode === 'all' || this.mode === 'subs');
+        this.includeMedia = options.includeMedia !== undefined
+            ? !!options.includeMedia
+            : (this.mode === 'all' || this.mode.includes('bat') || this.mode.includes('download'));
         this.headless = options.headless !== undefined ? !!options.headless : true;
         this.isAudioOnly = !!options.isAudioOnly;
         this.crss = options.crss || null;
@@ -594,13 +605,13 @@ class CourseBackupEngine extends EventEmitter {
                 let hasExpiringVideos = false;
                 let pendingDurableVideos = 0;
 
-                if (this.mode === 'all' || this.mode === 'files' || this.mode.includes('download')) {
+                if (this.includeDownloads || this.includeMedia) {
                     this.log(`\n[Smart Downloader] Processing lesson materials & assets for ${courseName}...`, 'info');
 
                     // Extract session cookies and user-agent from Puppeteer for authenticated downloads
                     let cookieHeader = '';
                     let userAgent = '';
-                    if (this.page && !this.page.isClosed()) {
+                    if (this.includeDownloads && this.page && !this.page.isClosed()) {
                         try {
                             const cookies = await this.page.cookies();
                             cookieHeader = cookies.map(c => `${c.name}=${c.value}`).join('; ');
@@ -619,46 +630,51 @@ class CourseBackupEngine extends EventEmitter {
                                     for (const lesson of modules[mod]) {
                                         if (!lesson) continue;
 
-                                        // 1. Save HTML lesson content directly via Node.js
-                                        if (lesson.html && typeof lesson.html === 'string' && lesson.html.trim()) {
-                                            try {
-                                                saveLessonHtml(lesson.html, lesson.title, courseDir);
-                                                savedHtmlCount++;
-                                            } catch (e) {
-                                                this.log(`Notice: Could not save HTML for ${lesson.title}: ${e.message}`, 'warning');
+                                        if (this.includeDownloads) {
+                                            // 1. Save HTML lesson content directly via Node.js
+                                            if (lesson.html && typeof lesson.html === 'string' && lesson.html.trim()) {
+                                                try {
+                                                    saveLessonHtml(lesson.html, lesson.title, courseDir);
+                                                    savedHtmlCount++;
+                                                } catch (e) {
+                                                    this.log(`Notice: Could not save HTML for ${lesson.title}: ${e.message}`, 'warning');
+                                                }
                                             }
-                                        }
 
-                                        // 2. Download lesson attachments / materials directly via Node.js
-                                        if (Array.isArray(lesson.downloads) && lesson.downloads.length > 0) {
-                                            for (const item of lesson.downloads) {
-                                                const fileUrl = typeof item === 'object' ? item.href : item;
-                                                const fileName = typeof item === 'object' ? (item.text || item.name) : '';
-                                                if (fileUrl) {
-                                                    try {
-                                                        const displayName = fileName || path.basename(fileUrl);
-                                                        this.log(`Downloading material: ${displayName}...`, 'info');
-                                                        await downloadMaterial(fileUrl, fileName, courseDir, {
-                                                            cookies: cookieHeader,
-                                                            referer: lesson.url || this.page?.url?.() || '',
-                                                            userAgent,
-                                                            page: this.page
-                                                        });
-                                                        this.log(`Downloaded material: ${displayName}`, 'success');
-                                                    } catch (e) {
-                                                        this.log(`Notice: Could not download material "${fileName}": ${e.message}`, 'warning');
+                                            // 2. Download lesson attachments / materials directly via Node.js
+                                            const attachmentList = Array.isArray(lesson.downloads) && lesson.downloads.length > 0
+                                                ? lesson.downloads
+                                                : (Array.isArray(lesson.attachments) ? lesson.attachments : []);
+                                            if (attachmentList.length > 0) {
+                                                for (const item of attachmentList) {
+                                                    const fileUrl = typeof item === 'object' ? (item.href || item.url) : item;
+                                                    const fileName = typeof item === 'object' ? (item.text || item.name) : '';
+                                                    if (fileUrl) {
+                                                        try {
+                                                            const displayName = fileName || path.basename(fileUrl);
+                                                            this.log(`Downloading material: ${displayName}...`, 'info');
+                                                            await downloadMaterial(fileUrl, fileName, courseDir, {
+                                                                cookies: cookieHeader,
+                                                                referer: lesson.url || this.page?.url?.() || '',
+                                                                userAgent,
+                                                                page: this.page
+                                                            });
+                                                            this.log(`Downloaded material: ${displayName}`, 'success');
+                                                        } catch (e) {
+                                                            this.log(`Notice: Could not download material "${fileName}": ${e.message}`, 'warning');
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
 
                                         // 3. Inspect video URLs for expiring tokens vs durable streams
-                                        const videoUrls = Array.isArray(lesson['video url(s)']) ? lesson['video url(s)'] : [];
-                                        for (const vUrl of videoUrls) {
-                                            const insp = inspectVideoUrl(vUrl);
-                                            if (insp.hasExpiringToken) {
-                                                hasExpiringVideos = true;
-                                                if (this.mode === 'all') {
+                                        if (this.includeMedia) {
+                                            const videoUrls = Array.isArray(lesson['video url(s)']) ? lesson['video url(s)'] : [];
+                                            for (const vUrl of videoUrls) {
+                                                const insp = inspectVideoUrl(vUrl);
+                                                if (insp.hasExpiringToken) {
+                                                    hasExpiringVideos = true;
                                                     this.log(`[${insp.provider.toUpperCase()}] Detected expiring playback token for: ${lesson.title}. Downloading video inline...`, 'info');
                                                     try {
                                                         await downloadVideoInline(vUrl, lesson.title, courseDir, {
@@ -668,9 +684,9 @@ class CourseBackupEngine extends EventEmitter {
                                                     } catch (e) {
                                                         this.log(`Inline video download notice for ${lesson.title}: ${e.message}`, 'warning');
                                                     }
+                                                } else {
+                                                    pendingDurableVideos++;
                                                 }
-                                            } else {
-                                                pendingDurableVideos++;
                                             }
                                         }
                                     }
@@ -684,16 +700,30 @@ class CourseBackupEngine extends EventEmitter {
                     }
                 }
 
-                // Generate batch files for durable streams or deferred downloads
+                // Generate batch files for durable streams, transcripts, or deferred downloads
                 let lastBatPath = null;
-                if (this.mode === 'all' || this.mode.includes('bat') || this.mode.includes('download')) {
-                    await jsonToBat.processDirectory(courseDir, null, { audioOnly: this.isAudioOnly });
-                    const candidateBat = path.join(courseDir, `${courseSlug}.bat`);
-                    if (fs.existsSync(candidateBat)) {
+                if (this.includeMedia || this.includeTranscripts) {
+                    const subsOnly = this.includeTranscripts && !this.includeMedia;
+                    const batResult = subsOnly
+                        ? await jsonToTranscripts.processDirectory(courseDir, null, {})
+                        : await jsonToBat.processDirectory(courseDir, null, {
+                            audioOnly: this.isAudioOnly,
+                            subtitles: this.includeTranscripts
+                        });
+                    if (batResult && batResult.transcriptFilesSaved > 0) {
+                        this.log(`Saved ${batResult.transcriptFilesSaved} native transcript file(s) (.txt).`, 'success');
+                    }
+                    const candidateBat = batResult?.batPaths?.[0] || null;
+                    if (candidateBat && fs.existsSync(candidateBat)) {
                         lastBatPath = candidateBat;
                         this.log(`Batch download script generated: ${path.basename(candidateBat)}`, 'info');
-                    } else {
-                        this.log(`No video downloads required for "${courseName}".`, 'info');
+                    } else if (!batResult?.transcriptFilesSaved) {
+                        this.log(
+                            subsOnly
+                                ? `No transcripts or subtitles available for "${courseName}" (no batch file generated).`
+                                : `No batch download tasks required for "${courseName}".`,
+                            'info'
+                        );
                     }
                 }
 

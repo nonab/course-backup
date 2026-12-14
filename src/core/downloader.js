@@ -664,12 +664,17 @@ function runBatchDownload(scriptPath, options = {}) {
         const scriptDir = path.dirname(scriptPath);
         const scriptName = path.basename(scriptPath);
 
-        // Count download commands in the script to calculate multi-video progress
+        const isSubsScript = /_subs\.bat$/i.test(scriptPath);
+        const isAudioScript = /_audio\.bat$/i.test(scriptPath);
+        const itemTypeLabel = isSubsScript ? 'Transcript' : (isAudioScript ? 'Audio' : 'Video');
+        const itemTypeNoun = isSubsScript ? 'transcript(s)' : (isAudioScript ? 'audio track(s)' : 'video(s)');
+
+        // Count download commands in the script to calculate multi-item progress
         let totalVideos = 1;
         let hasExplicitBackupItems = false;
         try {
             const lines = fs.readFileSync(scriptPath, 'utf8').split(/\r?\n/);
-            const itemLines = lines.filter(l => /^\s*echo\s+\[backup-item\]/i.test(l));
+            const itemLines = lines.filter(l => /^\s*echo\s+"?\[backup-item\]/i.test(l));
             if (itemLines.length > 0) {
                 totalVideos = itemLines.length;
                 hasExplicitBackupItems = true;
@@ -686,13 +691,13 @@ function runBatchDownload(scriptPath, options = {}) {
         const args = isWin ? ['/d', '/c', scriptPath] : [scriptPath];
 
         if (options.onLog) {
-            options.onLog(`[Batch Downloader] Starting download for ${totalVideos} video(s)...`, 'info');
+            options.onLog(`[Batch Downloader] Starting download for ${totalVideos} ${itemTypeNoun}...`, 'info');
         }
         if (options.onProgress) {
             options.onProgress(0);
         }
         if (options.onStatus) {
-            options.onStatus('downloading', 'Downloading Videos...');
+            options.onStatus('downloading', `Downloading ${isSubsScript ? 'Transcripts' : (isAudioScript ? 'Audio' : 'Videos')}...`);
         }
 
         const binCandidates = [
@@ -716,6 +721,7 @@ function runBatchDownload(scriptPath, options = {}) {
         registerActiveProcess(proc);
 
         let currentVideoIndex = 0;
+        let currentItemKey = '';
         let currentFileName = '';
         let lastReportedMilestone = -1;
         let lastLogTime = 0;
@@ -724,18 +730,29 @@ function runBatchDownload(scriptPath, options = {}) {
             const line = rawLine.trim();
             if (!line) return;
 
+            // Ignore Windows cmd prompt echoes first so raw commands never double-trigger [backup-item]
+            if (/^(@echo\s+off|chcp|mkdir|A subdirectory|cd\b|[A-Z]:\\.*>)/i.test(line)) {
+                return;
+            }
+
             // 0. Explicit backup item marker (from generated scripts)
             const itemMatch = line.match(/\[backup-item\]\s+(.+)$/i);
             if (itemMatch) {
-                const detectedName = path.basename(itemMatch[1].trim()).replace(/\.(mp4|mp3|m4a|webm|mkv|part)$/i, '');
-                if (detectedName !== currentFileName) {
+                const rawItem = itemMatch[1].trim().replace(/^["']+|["']+$/g, '');
+                const detectedName = path.basename(rawItem).replace(/\.(mp4|mp3|m4a|webm|mkv|vtt|srt|part)$/i, '');
+                if (rawItem !== currentItemKey) {
                     currentVideoIndex++;
+                    currentItemKey = rawItem;
                     currentFileName = detectedName;
                     lastReportedMilestone = -1;
+                    const displayIdx = Math.min(currentVideoIndex, totalVideos);
                     const fileLabel = currentFileName ? `: ${currentFileName}` : '';
                     if (options.onLog) {
-                        const displayIdx = Math.min(currentVideoIndex, totalVideos);
-                        options.onLog(`[Video ${displayIdx}/${totalVideos}] Started downloading${fileLabel}`, 'info');
+                        options.onLog(`[${itemTypeLabel} ${displayIdx}/${totalVideos}] Started downloading${fileLabel}`, 'info');
+                    }
+                    if (options.onProgress && totalVideos > 0) {
+                        const basePercent = Math.min(99, Math.round(((displayIdx - 1) / totalVideos) * 100));
+                        options.onProgress(basePercent);
                     }
                 }
                 return;
@@ -752,7 +769,7 @@ function runBatchDownload(scriptPath, options = {}) {
                     const fileLabel = currentFileName ? `: ${currentFileName}` : '';
                     if (options.onLog) {
                         const displayIdx = Math.min(currentVideoIndex, totalVideos);
-                        options.onLog(`[Video ${displayIdx}/${totalVideos}] Started downloading${fileLabel}`, 'info');
+                        options.onLog(`[${itemTypeLabel} ${displayIdx}/${totalVideos}] Started downloading${fileLabel}`, 'info');
                     }
                 } else if (!currentFileName) {
                     currentFileName = detectedName;
@@ -771,7 +788,7 @@ function runBatchDownload(scriptPath, options = {}) {
                     const fileLabel = currentFileName ? `: ${currentFileName}` : '';
                     if (options.onLog) {
                         const displayIdx = Math.min(currentVideoIndex, totalVideos);
-                        options.onLog(`[Video ${displayIdx}/${totalVideos}] Started downloading stream${fileLabel}`, 'info');
+                        options.onLog(`[${itemTypeLabel} ${displayIdx}/${totalVideos}] Started downloading stream${fileLabel}`, 'info');
                     }
                 } else if (!currentFileName) {
                     currentFileName = detectedName;
@@ -779,10 +796,6 @@ function runBatchDownload(scriptPath, options = {}) {
                 return;
             }
 
-            // Ignore shell noise (chcp, mkdir, command prompt echoes)
-            if (/^(chcp|mkdir|A subdirectory|cd\b|[A-Z]:\\.*>)/i.test(line)) {
-                return;
-            }
             if (/% Total|Dload\s+Upload|Time\s+Total/i.test(line)) {
                 return;
             }
@@ -813,9 +826,9 @@ function runBatchDownload(scriptPath, options = {}) {
                     lastLogTime = now;
                     const nameLabel = currentFileName ? ` "${currentFileName}"` : '';
                     if (singlePercent >= 100) {
-                        if (options.onLog) options.onLog(`[Video ${videoIdx}/${totalVideos}] ✔ Downloaded 100% of${nameLabel} (${totalSize})`, 'success');
+                        if (options.onLog) options.onLog(`[${itemTypeLabel} ${videoIdx}/${totalVideos}] ✔ Downloaded 100% of${nameLabel} (${totalSize})`, 'success');
                     } else {
-                        if (options.onLog) options.onLog(`[Video ${videoIdx}/${totalVideos}] Downloaded ${singlePercent}% of${nameLabel} (${downloadedSize}/${totalSize}) at ${speed}/s`, 'info');
+                        if (options.onLog) options.onLog(`[${itemTypeLabel} ${videoIdx}/${totalVideos}] Downloaded ${singlePercent}% of${nameLabel} (${downloadedSize}/${totalSize}) at ${speed}/s`, 'info');
                     }
                 }
                 return;
@@ -845,9 +858,9 @@ function runBatchDownload(scriptPath, options = {}) {
                     lastLogTime = now;
                     const nameLabel = currentFileName ? ` "${currentFileName}"` : '';
                     if (singlePercent >= 100) {
-                        if (options.onLog) options.onLog(`[Video ${videoIdx}/${totalVideos}] ✔ Downloaded 100% of${nameLabel} (${totalSize})`, 'success');
+                        if (options.onLog) options.onLog(`[${itemTypeLabel} ${videoIdx}/${totalVideos}] ✔ Downloaded 100% of${nameLabel} (${totalSize})`, 'success');
                     } else {
-                        if (options.onLog) options.onLog(`[Video ${videoIdx}/${totalVideos}] Downloaded ${singlePercent}% of${nameLabel} (${totalSize}) at ${speed}`, 'info');
+                        if (options.onLog) options.onLog(`[${itemTypeLabel} ${videoIdx}/${totalVideos}] Downloaded ${singlePercent}% of${nameLabel} (${totalSize}) at ${speed}`, 'info');
                     }
                 }
                 return;
@@ -889,7 +902,7 @@ function runBatchDownload(scriptPath, options = {}) {
             if (code === 0) {
                 if (options.onProgress) options.onProgress(100);
                 if (options.onStatus) options.onStatus('completed', 'Done');
-                if (options.onLog) options.onLog(`[Batch Downloader] All course media downloaded successfully!`, 'success');
+                if (options.onLog) options.onLog(`[Batch Downloader] All course ${isSubsScript ? 'transcripts' : 'media'} downloaded successfully!`, 'success');
                 resolve(true);
             } else {
                 reject(new Error(`Download script exited with code ${code}`));

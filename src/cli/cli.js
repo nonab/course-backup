@@ -29,14 +29,17 @@ Usage:
 
 Modes:
   json        Extract structure and save as JSON (default)
-  all         Extract structure, download media assets and batch files
+  all         Extract structure, download media assets, materials and transcripts
   files       Extract structure and download materials / files
+  subs        Extract structure and download transcripts (.vtt/.txt) without video
 
 Flags:
   --cookies=<path>       Path to session cookies JSON file
   --output-dir=<path>    Custom output destination folder
   --course=<ids>         Preselect course ID(s) (e.g. 1 or 1,2 or 0 for all)
   --audio-only           Extract/generate audio-only download tasks
+  --subs-only            Download transcripts (.vtt/.txt) without video
+  --no-subs              Skip subtitles/transcripts when downloading media
   --headful              Run browser in visible UI mode (useful for manual captcha)
   --help, -h             Show this help screen
 `);
@@ -77,7 +80,13 @@ Flags:
     const outputDir = flags['output-dir'] ? path.resolve(flags['output-dir']) : path.resolve(process.cwd(), 'output');
     const crss = flags.course || null;
     const isAudioOnly = !!flags['audio-only'];
+    const subsOnly = !!(flags['subs-only'] || mode === 'subs');
+    const noSubs = !!(flags['no-subs'] || flags['no-transcripts']);
     const headless = (flags.headful || flags['no-headless']) ? false : true;
+
+    const includeDownloads = (mode === 'all' || mode === 'files' || mode.includes('download'));
+    const includeMedia = !subsOnly && (mode === 'all' || mode.includes('bat') || mode.includes('download'));
+    const includeTranscripts = subsOnly || (!noSubs && mode === 'all') || !!flags.transcripts || !!flags.subs;
 
     console.log(`\nStarting Course Backup CLI`);
     console.log(`Target: ${url}`);
@@ -95,6 +104,10 @@ Flags:
         cookiesPath,
         crss,
         isAudioOnly,
+        includeStructure: true,
+        includeDownloads,
+        includeTranscripts,
+        includeMedia,
         headless
     });
 

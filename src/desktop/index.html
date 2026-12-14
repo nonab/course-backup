@@ -77,18 +77,10 @@
       background: #334155;
     }
 
-    /* Style active custom radio cards */
-    label:has(input[type="radio"]:checked) {
+    /* Style active custom layer checkbox cards */
+    label.layer-card:has(input[type="checkbox"]:checked) {
       border-color: #6366f1 !important;
       background-color: rgba(99, 102, 241, 0.08) !important;
-    }
-
-    label:has(input[type="radio"]:checked) .radio-dot {
-      display: block !important;
-    }
-
-    label:has(input[type="radio"]:checked) .radio-indicator {
-      border-color: #6366f1 !important;
     }
   </style>
 </head>
@@ -102,9 +94,14 @@
       <img src="icon.png" class="w-6 h-6 rounded-md object-contain shrink-0 pointer-events-none" alt="CB">
       <div class="flex items-center gap-2 min-w-0">
         <h1 class="text-sm font-semibold text-slate-200 tracking-tight shrink-0">Course Backup</h1>
-        <span class="text-xs text-slate-600 hidden sm:inline-block">·</span>
-        <span class="text-xs text-slate-400 hidden sm:inline-block truncate">Course Migration Tool</span>
+        <span class="text-xs text-slate-600 hidden lg:inline-block">·</span>
+        <span class="text-xs text-slate-400 hidden lg:inline-block truncate">Course Migration Tool</span>
       </div>
+      <button id="btnLoadJsonHeader" type="button" title="Load an existing course JSON manifest"
+        class="ml-1 flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-indigo-500/30 bg-indigo-950/30 hover:bg-indigo-600/30 hover:border-indigo-400/50 text-xs font-medium text-indigo-300 hover:text-white transition-colors cursor-pointer shrink-0">
+        <i data-lucide="file-json" class="w-3.5 h-3.5 text-indigo-400"></i>
+        <span>Load JSON</span>
+      </button>
     </div>
     <div class="flex items-center gap-2.5 shrink-0">
       <a href="https://ko-fi.com/nonab" target="_blank" title="Support project on Ko-fi"
@@ -128,59 +125,72 @@
   <main class="flex-1 p-3 flex flex-col md:flex-row gap-3 min-h-0 overflow-hidden">
 
     <!-- Left Column: Settings Form -->
-    <div class="w-full md:w-[410px] flex flex-col gap-2 shrink-0 min-h-0 overflow-y-auto custom-scrollbar pr-1">
+    <div id="leftSettingsPanel" class="w-full md:w-[410px] flex flex-col gap-2 shrink-0 min-h-0 overflow-y-auto custom-scrollbar pr-1">
       <div class="bg-[#0d1321] border border-slate-800 rounded-lg p-3.5 flex flex-col gap-2.5 shadow-sm">
 
-        <!-- Backup Mode -->
+        <!-- Backup Content Layers (2x2 Checkboxes) -->
         <div class="flex flex-col gap-1.5">
-          <label class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Backup Mode</label>
-          <div class="grid grid-cols-3 gap-1.5">
-            <!-- Option 1: JSON -->
-            <label
-              class="flex flex-col gap-1 p-2 rounded-md border border-slate-800 bg-[#080c14] hover:bg-slate-900/40 hover:border-slate-700 transition-colors cursor-pointer relative overflow-hidden group">
-              <input type="radio" name="archiveMode" value="json" checked class="sr-only">
-              <div class="flex items-center justify-between">
-                <span class="text-xs font-medium text-slate-200 group-hover:text-white transition-colors truncate">JSON
-                  Only</span>
-                <span
-                  class="radio-indicator w-3 h-3 rounded-full border border-slate-600 flex items-center justify-center bg-slate-950 group-hover:border-indigo-500 shrink-0">
-                  <span class="radio-dot w-1.5 h-1.5 rounded-full bg-indigo-500 hidden"></span>
-                </span>
+          <div class="flex items-center justify-between">
+            <label class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Backup Content</label>
+            <span id="sourceModePill" class="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-400">From URL</span>
+          </div>
+          <div class="grid grid-cols-2 gap-1.5">
+            <!-- 1. Structure -->
+            <label id="optStructureCard"
+              class="layer-card flex items-start gap-2 p-2 rounded-md border border-slate-800 bg-[#080c14] hover:bg-slate-900/40 hover:border-slate-700 transition-colors cursor-pointer select-none group">
+              <input type="checkbox" id="optStructureCheck" checked
+                class="mt-0.5 w-3.5 h-3.5 rounded text-indigo-600 focus:ring-indigo-500 bg-slate-950 border-slate-700 transition-colors cursor-pointer shrink-0">
+              <div class="flex flex-col min-w-0">
+                <span class="text-xs font-medium text-slate-200 group-hover:text-white transition-colors truncate">Structure</span>
+                <span id="optStructureDesc" class="text-[10px] text-slate-500 truncate">Course JSON</span>
               </div>
-              <span class="text-[10px] text-slate-500 group-hover:text-slate-400 transition-colors truncate">Scrape
-                structure</span>
             </label>
 
-            <!-- Option 2: Full -->
-            <label
-              class="flex flex-col gap-1 p-2 rounded-md border border-slate-800 bg-[#080c14] hover:bg-slate-900/40 hover:border-slate-700 transition-colors cursor-pointer relative overflow-hidden group">
-              <input type="radio" name="archiveMode" value="all" class="sr-only">
-              <div class="flex items-center justify-between">
-                <span class="text-xs font-medium text-slate-200 group-hover:text-white transition-colors truncate">Full
-                  Backup</span>
-                <span
-                  class="radio-indicator w-3 h-3 rounded-full border border-slate-600 flex items-center justify-center bg-slate-950 group-hover:border-indigo-500 shrink-0">
-                  <span class="radio-dot w-1.5 h-1.5 rounded-full bg-indigo-500 hidden"></span>
-                </span>
+            <!-- 2. Downloads -->
+            <label id="optDownloadsCard"
+              class="layer-card flex items-start gap-2 p-2 rounded-md border border-slate-800 bg-[#080c14] hover:bg-slate-900/40 hover:border-slate-700 transition-colors cursor-pointer select-none group">
+              <input type="checkbox" id="optDownloadsCheck"
+                class="mt-0.5 w-3.5 h-3.5 rounded text-indigo-600 focus:ring-indigo-500 bg-slate-950 border-slate-700 transition-colors cursor-pointer shrink-0">
+              <div class="flex flex-col min-w-0">
+                <span class="text-xs font-medium text-slate-200 group-hover:text-white transition-colors truncate">Downloads</span>
+                <span class="text-[10px] text-slate-500 truncate">HTML & files</span>
               </div>
-              <span class="text-[10px] text-slate-500 group-hover:text-slate-400 transition-colors truncate">JSON +
-                media</span>
             </label>
 
-            <!-- Option 3: From JSON -->
-            <label
-              class="flex flex-col gap-1 p-2 rounded-md border border-slate-800 bg-[#080c14] hover:bg-slate-900/40 hover:border-slate-700 transition-colors cursor-pointer relative overflow-hidden group">
-              <input type="radio" name="archiveMode" value="from-json" class="sr-only">
-              <div class="flex items-center justify-between">
-                <span class="text-xs font-medium text-slate-200 group-hover:text-white transition-colors truncate">From
-                  JSON</span>
-                <span
-                  class="radio-indicator w-3 h-3 rounded-full border border-slate-600 flex items-center justify-center bg-slate-950 group-hover:border-indigo-500 shrink-0">
-                  <span class="radio-dot w-1.5 h-1.5 rounded-full bg-indigo-500 hidden"></span>
-                </span>
+            <!-- 3. Transcripts -->
+            <label id="optTranscriptsCard"
+              class="layer-card flex items-start gap-2 p-2 rounded-md border border-slate-800 bg-[#080c14] hover:bg-slate-900/40 hover:border-slate-700 transition-colors cursor-pointer select-none group">
+              <input type="checkbox" id="optTranscriptsCheck"
+                class="mt-0.5 w-3.5 h-3.5 rounded text-indigo-600 focus:ring-indigo-500 bg-slate-950 border-slate-700 transition-colors cursor-pointer shrink-0">
+              <div class="flex flex-col min-w-0">
+                <span class="text-xs font-medium text-slate-200 group-hover:text-white transition-colors truncate">Transcripts</span>
+                <span class="text-[10px] text-slate-500 truncate">.vtt / .txt</span>
               </div>
-              <span class="text-[10px] text-slate-500 group-hover:text-slate-400 transition-colors truncate">Download
-                local</span>
+            </label>
+
+            <!-- 4. Media -->
+            <label id="optMediaCard"
+              class="layer-card flex items-start gap-2 p-2 rounded-md border border-slate-800 bg-[#080c14] hover:bg-slate-900/40 hover:border-slate-700 transition-colors cursor-pointer select-none group">
+              <input type="checkbox" id="optMediaCheck"
+                class="mt-0.5 w-3.5 h-3.5 rounded text-indigo-600 focus:ring-indigo-500 bg-slate-950 border-slate-700 transition-colors cursor-pointer shrink-0">
+              <div class="flex flex-col min-w-0">
+                <span class="text-xs font-medium text-slate-200 group-hover:text-white transition-colors truncate">Media</span>
+                <span class="text-[10px] text-slate-500 truncate">Video / Audio</span>
+              </div>
+            </label>
+          </div>
+
+          <!-- Audio-only sub-option (active when Media is checked) -->
+          <div id="audioOnlyOptionWrapper" class="px-0.5 pt-0.5">
+            <label class="flex items-center gap-2 cursor-pointer select-none group">
+              <input type="checkbox" id="audioOnlyCheck"
+                class="w-3.5 h-3.5 rounded text-indigo-600 focus:ring-indigo-500 bg-slate-950 border-slate-700 transition-colors cursor-pointer">
+              <span id="audioOnlyLabel"
+                class="text-xs text-slate-400 group-hover:text-slate-300 transition-colors flex items-center gap-1.5">
+                <i data-lucide="headphones"
+                  class="w-3.5 h-3.5 text-slate-500 group-hover:text-indigo-400 transition-colors"></i>
+                Extract audio only (MP3) when downloading media
+              </span>
             </label>
           </div>
         </div>
@@ -242,47 +252,20 @@
             <span id="cookiesOnlyNoticeText">Skool uses Cloudflare protection. Credentials are disabled; session cookies
               are required.</span>
           </div>
-
-          <!-- Cookies File Selection -->
-          <div class="flex flex-col gap-1">
-            <label class="text-xs font-medium text-slate-300">Session Cookies <span
-                class="text-slate-500 text-[11px]">(Optional .json file)</span></label>
-            <div class="flex gap-1.5">
-              <div class="relative flex-1">
-                <span class="absolute inset-y-0 left-0 pl-2.5 flex items-center pointer-events-none text-slate-500">
-                  <i data-lucide="cookie" class="w-3.5 h-3.5"></i>
-                </span>
-                <input type="text" id="cookiesPath" readonly placeholder="Auto-detect (cookies/<domain>*.json)"
-                  class="w-full bg-[#080c14] border border-slate-800 rounded-md py-1.5 pl-8 pr-3 text-xs focus:outline-none text-slate-400 select-none">
-              </div>
-              <button id="btnBrowseCookies" type="button"
-                class="px-3 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-md text-xs font-medium transition-colors border border-slate-700 flex items-center justify-center shrink-0">
-                Browse
-              </button>
-            </div>
-            <!-- Live Auto-Detection / Status Badge -->
-            <div id="cookiesDetectedBadge" class="hidden text-[11px] flex items-center gap-1.5 font-medium">
-              <i data-lucide="check-circle" class="w-3.5 h-3.5 shrink-0 text-emerald-400"></i>
-              <span id="cookiesDetectedText" class="truncate font-mono">Auto-detected: cookies/...</span>
-            </div>
-            <div class="flex items-center justify-between text-[11px] text-slate-400 px-0.5 leading-none mt-0.5">
-              <button id="btnOpenCookiesFolder" type="button"
-                class="text-indigo-400 hover:text-indigo-300 font-medium transition-colors flex items-center gap-1 cursor-pointer">
-                <i data-lucide="folder-open" class="w-3 h-3"></i>
-                <span>Open cookies folder</span>
-              </button>
-              <button id="btnResetCookies" type="button"
-                class="hidden text-slate-400 hover:text-slate-300 font-medium transition-colors">Reset to
-                auto-detect</button>
-            </div>
-          </div>
         </div>
 
-        <!-- From JSON Section (Visible ONLY in 'from-json' mode) -->
-        <div id="fromJsonSection" class="hidden flex flex-col gap-2.5">
+        <!-- From JSON Section (Visible ONLY when a JSON file is loaded) -->
+        <div id="fromJsonSection" class="hidden flex flex-col gap-2">
           <div class="flex flex-col gap-1">
-            <label class="text-xs font-medium text-slate-300">Course JSON Manifest <span
-                class="text-indigo-400">*</span></label>
+            <div class="flex items-center justify-between">
+              <label class="text-xs font-medium text-slate-300">Course JSON Manifest <span
+                  class="text-indigo-400">*</span></label>
+              <button id="btnCloseJson" type="button"
+                class="text-[11px] text-slate-400 hover:text-white flex items-center gap-1 transition-colors cursor-pointer">
+                <i data-lucide="x" class="w-3 h-3"></i>
+                <span>Back to URL</span>
+              </button>
+            </div>
             <div class="flex gap-1.5">
               <div class="relative flex-1">
                 <span class="absolute inset-y-0 left-0 pl-2.5 flex items-center pointer-events-none text-slate-500">
@@ -305,23 +288,42 @@
             <i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-400 shrink-0"></i>
             <div class="flex flex-col min-w-0 flex-1">
               <span id="jsonCourseTitle" class="text-xs font-medium text-slate-200 truncate">Course Title</span>
-              <span id="jsonCourseLessons" class="text-[10px] text-slate-400 font-mono">0 lessons ready to
-                download</span>
+              <span id="jsonCourseLessons" class="text-[10px] text-slate-400 font-mono">0 lessons ready</span>
             </div>
           </div>
+        </div>
 
-          <!-- Audio-only option for JSON mode -->
-          <div class="px-0.5 pt-0.5">
-            <label class="flex items-center gap-2 cursor-pointer select-none group">
-              <input type="checkbox" id="jsonAudioOnlyCheck"
-                class="w-3.5 h-3.5 rounded text-indigo-600 focus:ring-indigo-500 bg-slate-950 border-slate-700 transition-colors cursor-pointer">
-              <span
-                class="text-xs text-slate-400 group-hover:text-slate-300 transition-colors flex items-center gap-1.5">
-                <i data-lucide="headphones"
-                  class="w-3.5 h-3.5 text-slate-500 group-hover:text-indigo-400 transition-colors"></i>
-                Extract audio only (MP3)
+        <!-- Cookies File Selection (shared between URL and Loaded JSON modes) -->
+        <div class="flex flex-col gap-1">
+          <label class="text-xs font-medium text-slate-300">Session Cookies <span
+              class="text-slate-500 text-[11px]">(Optional .json file)</span></label>
+          <div class="flex gap-1.5">
+            <div class="relative flex-1">
+              <span class="absolute inset-y-0 left-0 pl-2.5 flex items-center pointer-events-none text-slate-500">
+                <i data-lucide="cookie" class="w-3.5 h-3.5"></i>
               </span>
-            </label>
+              <input type="text" id="cookiesPath" readonly placeholder="Auto-detect (cookies/<domain>*.json)"
+                class="w-full bg-[#080c14] border border-slate-800 rounded-md py-1.5 pl-8 pr-3 text-xs focus:outline-none text-slate-400 select-none">
+            </div>
+            <button id="btnBrowseCookies" type="button"
+              class="px-3 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-md text-xs font-medium transition-colors border border-slate-700 flex items-center justify-center shrink-0">
+              Browse
+            </button>
+          </div>
+          <!-- Live Auto-Detection / Status Badge -->
+          <div id="cookiesDetectedBadge" class="hidden text-[11px] flex items-center gap-1.5 font-medium">
+            <i data-lucide="check-circle" class="w-3.5 h-3.5 shrink-0 text-emerald-400"></i>
+            <span id="cookiesDetectedText" class="truncate font-mono">Auto-detected: cookies/...</span>
+          </div>
+          <div class="flex items-center justify-between text-[11px] text-slate-400 px-0.5 leading-none mt-0.5">
+            <button id="btnOpenCookiesFolder" type="button"
+              class="text-indigo-400 hover:text-indigo-300 font-medium transition-colors flex items-center gap-1 cursor-pointer">
+              <i data-lucide="folder-open" class="w-3 h-3"></i>
+              <span>Open cookies folder</span>
+            </button>
+            <button id="btnResetCookies" type="button"
+              class="hidden text-slate-400 hover:text-slate-300 font-medium transition-colors">Reset to
+              auto-detect</button>
           </div>
         </div>
 
@@ -502,10 +504,10 @@
         </div>
         <div id="completeBatchInfo" class="hidden flex flex-col gap-1 pt-1.5 border-t border-slate-800">
           <div class="flex items-center justify-between">
-            <span class="text-slate-400">Video Downloads:</span>
+            <span class="text-slate-400">Batch Script:</span>
             <span id="completeBatchText" class="text-[11px] text-indigo-300 font-mono">...</span>
           </div>
-          <p class="text-[10px] text-slate-500">You can download videos right now in the app, or run the script later.
+          <p class="text-[10px] text-slate-500">You can run this download script right now in the app, or run it later.
           </p>
         </div>
       </div>
@@ -524,7 +526,7 @@
         <button id="btnCompleteRunDownload"
           class="hidden px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-500 active:bg-indigo-700 text-white text-xs font-medium rounded-md transition-colors flex items-center gap-1.5">
           <i data-lucide="play" class="w-3.5 h-3.5"></i>
-          <span>Download Videos in App</span>
+          <span>Run Download in App</span>
         </button>
       </div>
     </div>
@@ -559,7 +561,11 @@
     const cookiesDetectedText = document.getElementById('cookiesDetectedText');
     const btnOpenCookiesFolder = document.getElementById('btnOpenCookiesFolder');
 
-    // Mode-switching and From-JSON DOM elements
+    // Source switching, layers, and From-JSON DOM elements
+    const btnLoadJsonHeader = document.getElementById('btnLoadJsonHeader');
+    const btnCloseJson = document.getElementById('btnCloseJson');
+    const sourceModePill = document.getElementById('sourceModePill');
+    const leftSettingsPanel = document.getElementById('leftSettingsPanel');
     const platformScrapeSection = document.getElementById('platformScrapeSection');
     const fromJsonSection = document.getElementById('fromJsonSection');
     const headfulOptionWrapper = document.getElementById('headfulOptionWrapper');
@@ -570,61 +576,167 @@
     const jsonCourseBadge = document.getElementById('jsonCourseBadge');
     const jsonCourseTitle = document.getElementById('jsonCourseTitle');
     const jsonCourseLessons = document.getElementById('jsonCourseLessons');
-    const jsonAudioOnlyCheck = document.getElementById('jsonAudioOnlyCheck');
 
-    function handleModeChange() {
-      const mode = getSelectedMode();
-      localStorage.setItem('cp_archiveMode', mode);
+    const optStructureCheck = document.getElementById('optStructureCheck');
+    const optStructureCard = document.getElementById('optStructureCard');
+    const optStructureDesc = document.getElementById('optStructureDesc');
+    const optDownloadsCheck = document.getElementById('optDownloadsCheck');
+    const optTranscriptsCheck = document.getElementById('optTranscriptsCheck');
+    const optMediaCheck = document.getElementById('optMediaCheck');
+    const audioOnlyCheck = document.getElementById('audioOnlyCheck');
+    const audioOnlyOptionWrapper = document.getElementById('audioOnlyOptionWrapper');
 
-      if (mode === 'from-json') {
+    let currentSourceMode = 'url'; // 'url' | 'from-json'
+    let jsonSampleUrl = null;
+    let urlStructureChecked = true;
+
+    function syncAudioOnlyState() {
+      const mediaOn = optMediaCheck && optMediaCheck.checked;
+      if (audioOnlyCheck) {
+        audioOnlyCheck.disabled = !mediaOn;
+      }
+      if (audioOnlyOptionWrapper) {
+        audioOnlyOptionWrapper.classList.toggle('opacity-40', !mediaOn);
+      }
+    }
+
+    function saveLayerPreferences() {
+      try {
+        localStorage.setItem('cp_optStructure', optStructureCheck?.checked ? '1' : '0');
+        localStorage.setItem('cp_optDownloads', optDownloadsCheck?.checked ? '1' : '0');
+        localStorage.setItem('cp_optTranscripts', optTranscriptsCheck?.checked ? '1' : '0');
+        localStorage.setItem('cp_optMedia', optMediaCheck?.checked ? '1' : '0');
+        localStorage.setItem('cp_audioOnly', audioOnlyCheck?.checked ? '1' : '0');
+      } catch (_) { }
+    }
+
+    function applySourceMode(sourceMode) {
+      currentSourceMode = sourceMode === 'from-json' ? 'from-json' : 'url';
+
+      if (currentSourceMode === 'from-json') {
         if (platformScrapeSection) platformScrapeSection.classList.add('hidden');
         if (fromJsonSection) fromJsonSection.classList.remove('hidden');
         if (headfulOptionWrapper) headfulOptionWrapper.classList.add('hidden');
+        if (sourceModePill) {
+          sourceModePill.textContent = 'From JSON';
+          sourceModePill.className = 'text-[10px] font-medium px-1.5 py-0.5 rounded bg-indigo-950/60 text-indigo-300 border border-indigo-500/30';
+        }
+        if (optStructureCheck) {
+          urlStructureChecked = optStructureCheck.checked;
+          optStructureCheck.checked = true;
+          optStructureCheck.disabled = true;
+        }
+        if (optStructureCard) optStructureCard.classList.add('opacity-70', 'cursor-default');
+        if (optStructureDesc) optStructureDesc.textContent = 'Loaded JSON';
+        if (btnLoadJsonHeader) {
+          btnLoadJsonHeader.classList.add('bg-indigo-600/30', 'border-indigo-400/60', 'text-white');
+        }
         if (btnStartText) btnStartText.textContent = 'Start Download';
         if (btnStartIcon) btnStartIcon.setAttribute('data-lucide', 'download');
       } else {
         if (platformScrapeSection) platformScrapeSection.classList.remove('hidden');
         if (fromJsonSection) fromJsonSection.classList.add('hidden');
         if (headfulOptionWrapper) headfulOptionWrapper.classList.remove('hidden');
+        if (sourceModePill) {
+          sourceModePill.textContent = 'From URL';
+          sourceModePill.className = 'text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-400';
+        }
+        if (optStructureCheck) {
+          optStructureCheck.disabled = false;
+          optStructureCheck.checked = urlStructureChecked || optDownloadsCheck.checked || optTranscriptsCheck.checked || optMediaCheck.checked;
+        }
+        if (optStructureCard) optStructureCard.classList.remove('opacity-70', 'cursor-default');
+        if (optStructureDesc) optStructureDesc.textContent = 'Course JSON';
+        if (btnLoadJsonHeader) {
+          btnLoadJsonHeader.classList.remove('bg-indigo-600/30', 'border-indigo-400/60', 'text-white');
+        }
         if (btnStartText) btnStartText.textContent = 'Start Backup';
         if (btnStartIcon) btnStartIcon.setAttribute('data-lucide', 'play');
       }
+
+      syncAudioOnlyState();
       lucide.createIcons();
+      updateCookiesDetection();
       validateForm();
     }
 
-    document.querySelectorAll('input[name="archiveMode"]').forEach(radio => {
-      radio.addEventListener('change', handleModeChange);
+    // Auto-ensure Structure is checked in URL mode if any downstream layer is selected
+    [optDownloadsCheck, optTranscriptsCheck, optMediaCheck].forEach(chk => {
+      if (!chk) return;
+      chk.addEventListener('change', () => {
+        if (currentSourceMode === 'url' && chk.checked && optStructureCheck) {
+          optStructureCheck.checked = true;
+          urlStructureChecked = true;
+        }
+        syncAudioOnlyState();
+        saveLayerPreferences();
+        validateForm();
+      });
     });
+
+    if (optStructureCheck) {
+      optStructureCheck.addEventListener('change', () => {
+        if (currentSourceMode === 'url') {
+          if (!optStructureCheck.checked && (optDownloadsCheck.checked || optTranscriptsCheck.checked || optMediaCheck.checked)) {
+            optStructureCheck.checked = true;
+          }
+          urlStructureChecked = optStructureCheck.checked;
+          saveLayerPreferences();
+          validateForm();
+        }
+      });
+    }
+
+    if (audioOnlyCheck) {
+      audioOnlyCheck.addEventListener('change', () => {
+        saveLayerPreferences();
+        validateForm();
+      });
+    }
 
     function handleJsonFileSelected(res) {
       if (res && res.filePath) {
         jsonManifestPath.value = res.filePath;
+        jsonSampleUrl = res.sampleUrl || null;
         jsonCourseTitle.textContent = res.courseName || 'Course Manifest';
-        jsonCourseLessons.textContent = `${res.lessonCount || 0} lessons identified`;
+        const filesSummary = res.downloadableCount > 0 ? ` · ${res.downloadableCount} file(s)` : '';
+        jsonCourseLessons.textContent = `${res.lessonCount || 0} lesson(s)${filesSummary}`;
         jsonCourseBadge.classList.remove('hidden');
-        lucide.createIcons();
-        validateForm();
+        applySourceMode('from-json');
       }
     }
 
+    async function promptAndLoadJson() {
+      const res = await window.api.selectCourseJson();
+      handleJsonFileSelected(res);
+    }
+
+    if (btnLoadJsonHeader) {
+      btnLoadJsonHeader.addEventListener('click', promptAndLoadJson);
+    }
+
     if (btnBrowseJson) {
-      btnBrowseJson.addEventListener('click', async () => {
-        const res = await window.api.selectCourseJson();
-        handleJsonFileSelected(res);
+      btnBrowseJson.addEventListener('click', promptAndLoadJson);
+    }
+
+    if (btnCloseJson) {
+      btnCloseJson.addEventListener('click', () => {
+        jsonManifestPath.value = '';
+        jsonSampleUrl = null;
+        jsonCourseBadge.classList.add('hidden');
+        applySourceMode('url');
       });
     }
 
-    // Drag and drop support for course manifest JSON
-    const fromJsonSectionEl = document.getElementById('fromJsonSection');
-    if (fromJsonSectionEl) {
+    // Drag and drop support for course manifest JSON anywhere in the left settings panel
+    if (leftSettingsPanel) {
       ['dragenter', 'dragover'].forEach(name => {
-        fromJsonSectionEl.addEventListener(name, (e) => {
+        leftSettingsPanel.addEventListener(name, (e) => {
           e.preventDefault();
           e.stopPropagation();
         });
       });
-      fromJsonSectionEl.addEventListener('drop', async (e) => {
+      leftSettingsPanel.addEventListener('drop', async (e) => {
         e.preventDefault();
         e.stopPropagation();
         const file = e.dataTransfer?.files?.[0];
@@ -679,15 +791,9 @@
     const btnModalSubmit = document.getElementById('btnModalSubmit');
     const btnModalCancel = document.getElementById('btnModalCancel');
 
-    // Helper functions to get/set selected radio mode
+    // Current source mode helper ('url' | 'from-json')
     function getSelectedMode() {
-      const checkedRadio = document.querySelector('input[name="archiveMode"]:checked');
-      return checkedRadio ? checkedRadio.value : 'json';
-    }
-
-    function setSelectedMode(val) {
-      const radio = document.querySelector(`input[name="archiveMode"][value="${val}"]`);
-      if (radio) radio.checked = true;
+      return currentSourceMode;
     }
 
     let isRunning = false;
@@ -792,8 +898,10 @@
     }
 
     async function updateCookiesDetection() {
-      const url = urlInput.value.trim();
-      if (!url.startsWith('http') || !window.api || !window.api.findCookiesFile) {
+      const targetUrl = currentSourceMode === 'from-json'
+        ? (jsonSampleUrl || '')
+        : urlInput.value.trim();
+      if (!targetUrl.startsWith('http') || !window.api || !window.api.findCookiesFile) {
         autoDetectedCookiePath = null;
         if (cookiesDetectedBadge) cookiesDetectedBadge.classList.add('hidden');
         return;
@@ -807,8 +915,8 @@
 
       try {
         const detected = await window.api.findCookiesFile({
-          url,
-          platformId: currentMatchedPlatform ? currentMatchedPlatform.id : ''
+          url: targetUrl,
+          platformId: currentSourceMode === 'url' && currentMatchedPlatform ? currentMatchedPlatform.id : ''
         });
 
         if (detected) {
@@ -824,14 +932,14 @@
           }
         } else {
           autoDetectedCookiePath = null;
-          const isCookiesOnly = currentMatchedPlatform && (
+          const isCookiesOnly = currentSourceMode === 'url' && currentMatchedPlatform && (
             (currentMatchedPlatform.authMethods && currentMatchedPlatform.authMethods.length === 1 && currentMatchedPlatform.authMethods[0] === 'cookies') ||
             currentMatchedPlatform.id === 'skool'
           );
 
           if (isCookiesOnly && (!cookiesPathInput.value || cookiesPathInput.value.trim() === '')) {
             if (cookiesDetectedBadge && cookiesDetectedText) {
-              const rootDomain = url.replace(/^https?:\/\//i, '').split('/')[0].replace(/^www\./i, '');
+              const rootDomain = targetUrl.replace(/^https?:\/\//i, '').split('/')[0].replace(/^www\./i, '');
               cookiesDetectedText.textContent = `Missing cookies in cookies/ folder (e.g. *${rootDomain}*.json)`;
               cookiesDetectedBadge.className = 'text-[11px] text-amber-400 flex items-center gap-1.5 font-medium mt-1';
               cookiesDetectedBadge.classList.remove('hidden');
@@ -886,8 +994,32 @@
     async function initForm() {
       urlInput.value = localStorage.getItem('cp_url') || urlInput.value || '';
       usernameInput.value = localStorage.getItem('cp_username') || usernameInput.value || '';
-      setSelectedMode(localStorage.getItem('cp_archiveMode') || 'json');
-      handleModeChange();
+
+      const savedArchiveMode = localStorage.getItem('cp_archiveMode');
+      const hasLayerPrefs = localStorage.getItem('cp_optStructure') !== null;
+
+      if (hasLayerPrefs) {
+        urlStructureChecked = localStorage.getItem('cp_optStructure') !== '0';
+        if (optStructureCheck) optStructureCheck.checked = urlStructureChecked;
+        if (optDownloadsCheck) optDownloadsCheck.checked = localStorage.getItem('cp_optDownloads') === '1';
+        if (optTranscriptsCheck) optTranscriptsCheck.checked = localStorage.getItem('cp_optTranscripts') === '1';
+        if (optMediaCheck) optMediaCheck.checked = localStorage.getItem('cp_optMedia') === '1';
+        if (audioOnlyCheck) audioOnlyCheck.checked = localStorage.getItem('cp_audioOnly') === '1';
+      } else if (savedArchiveMode === 'all') {
+        urlStructureChecked = true;
+        if (optStructureCheck) optStructureCheck.checked = true;
+        if (optDownloadsCheck) optDownloadsCheck.checked = true;
+        if (optTranscriptsCheck) optTranscriptsCheck.checked = true;
+        if (optMediaCheck) optMediaCheck.checked = true;
+      } else {
+        urlStructureChecked = true;
+        if (optStructureCheck) optStructureCheck.checked = true;
+        if (optDownloadsCheck) optDownloadsCheck.checked = false;
+        if (optTranscriptsCheck) optTranscriptsCheck.checked = false;
+        if (optMediaCheck) optMediaCheck.checked = false;
+      }
+
+      applySourceMode('url');
       const savedPath = localStorage.getItem('cp_downloadPath');
       if (savedPath) {
         downloadPathInput.value = savedPath;
@@ -921,13 +1053,19 @@
     function validateForm() {
       const mode = getSelectedMode();
       const isEulaOk = eulaCheck.checked;
+      const anyActionSelected = !!(
+        (optDownloadsCheck && optDownloadsCheck.checked) ||
+        (optTranscriptsCheck && optTranscriptsCheck.checked) ||
+        (optMediaCheck && optMediaCheck.checked)
+      );
 
       if (mode === 'from-json') {
         const hasJson = jsonManifestPath && jsonManifestPath.value && jsonManifestPath.value.trim() !== '';
-        btnStart.disabled = !hasJson || isEulaOk === false || isRunning;
+        btnStart.disabled = !hasJson || !anyActionSelected || isEulaOk === false || isRunning;
         return;
       }
 
+      const hasStructure = optStructureCheck && optStructureCheck.checked;
       const isUrlOk = urlInput.value.trim().startsWith('http');
       const username = usernameInput.value.trim();
       const password = passwordInput.value.trim();
@@ -974,7 +1112,7 @@
         }
       }
 
-      btnStart.disabled = !isUrlOk || isEulaOk === false || !isCredentialsOk || isRunning;
+      btnStart.disabled = !isUrlOk || !hasStructure || isEulaOk === false || !isCredentialsOk || isRunning;
     }
 
     // Parse composite credentials pasted as URL:LOGIN:PASSWORD
@@ -1127,33 +1265,45 @@
       consoleLog.innerHTML = '<div class="text-slate-500">// Console logs cleared.</div>';
     });
 
+    async function ensureRequiredDependencies(needsFfmpeg = true) {
+      try {
+        const deps = await window.api.checkDependencies();
+        const depsOk = needsFfmpeg ? deps.allOk : deps.ytdlp.found;
+        if (!depsOk) {
+          updateStatusUI('error', 'Missing dependencies');
+          if (!deps.ytdlp.found && (needsFfmpeg && !deps.ffmpeg.found)) {
+            log('Missing dependencies: "yt-dlp" and "ffmpeg" are required to download course videos and audio.', 'error');
+            log('Install: Run "winget install yt-dlp Gyan.FFmpeg" (restart app after), or place yt-dlp.exe and ffmpeg.exe into bin/ folder.', 'warning');
+          } else if (!deps.ytdlp.found) {
+            log('Missing dependency: "yt-dlp" is required to download video/audio streams and transcripts.', 'error');
+            log('Install: Run "winget install yt-dlp" (restart app after), or place yt-dlp.exe into bin/ folder.', 'warning');
+          } else if (needsFfmpeg && !deps.ffmpeg.found) {
+            log('Missing dependency: "ffmpeg" is required for stream muxing (e.g. Vimeo/HLS) and audio extraction.', 'error');
+            log('Install: Run "winget install Gyan.FFmpeg" (restart app after), or place ffmpeg.exe into bin/ folder.', 'warning');
+          }
+          return false;
+        }
+      } catch (e) {
+        console.warn('Dependency check skipped due to error:', e);
+      }
+      return true;
+    }
+
     // Start process
     btnStart.addEventListener('click', async () => {
       if (isRunning) return;
 
       const mode = getSelectedMode();
+      const includeStructure = optStructureCheck ? optStructureCheck.checked : true;
+      const includeDownloads = optDownloadsCheck ? optDownloadsCheck.checked : false;
+      const includeTranscripts = optTranscriptsCheck ? optTranscriptsCheck.checked : false;
+      const includeMedia = optMediaCheck ? optMediaCheck.checked : false;
+      const isAudioOnly = includeMedia && audioOnlyCheck ? audioOnlyCheck.checked : false;
 
-      // Check media dependencies (yt-dlp and ffmpeg) only when downloading media
-      if (mode === 'all' || mode === 'from-json') {
-        try {
-          const deps = await window.api.checkDependencies();
-          if (!deps.allOk) {
-            updateStatusUI('error', 'Missing dependencies');
-            if (!deps.ytdlp.found && !deps.ffmpeg.found) {
-              log('Missing dependencies: "yt-dlp" and "ffmpeg" are required to download course videos and audio.', 'error');
-              log('Install: Run "winget install yt-dlp Gyan.FFmpeg" (restart app after), or place yt-dlp.exe and ffmpeg.exe into bin/ folder.', 'warning');
-            } else if (!deps.ytdlp.found) {
-              log('Missing dependency: "yt-dlp" is required to download video/audio streams.', 'error');
-              log('Install: Run "winget install yt-dlp" (restart app after), or place yt-dlp.exe into bin/ folder.', 'warning');
-            } else if (!deps.ffmpeg.found) {
-              log('Missing dependency: "ffmpeg" is required for stream muxing (e.g. Vimeo/HLS) and audio extraction.', 'error');
-              log('Install: Run "winget install Gyan.FFmpeg" (restart app after), or place ffmpeg.exe into bin/ folder.', 'warning');
-            }
-            return;
-          }
-        } catch (e) {
-          console.warn('Dependency check skipped due to error:', e);
-        }
+      // Check dependencies only when transcripts or media are requested
+      if (includeTranscripts || includeMedia) {
+        const depsOk = await ensureRequiredDependencies(includeMedia);
+        if (!depsOk) return;
       }
 
       // Clear previous console logs and reset progress
@@ -1164,12 +1314,19 @@
       isRunning = true;
       btnStart.disabled = true;
 
+      const effectiveCookies = cookiesPathInput.value.trim() || autoDetectedCookiePath || '';
+      saveLayerPreferences();
+
       if (mode === 'from-json') {
         updateStatusUI('downloading', 'Initializing download...');
         window.api.startFromJson({
           jsonPath: jsonManifestPath.value.trim(),
           downloadPath: downloadPathInput.value,
-          audioOnly: jsonAudioOnlyCheck ? jsonAudioOnlyCheck.checked : false
+          cookiesPath: effectiveCookies,
+          includeDownloads,
+          includeTranscripts,
+          includeMedia,
+          audioOnly: isAudioOnly
         });
         return;
       }
@@ -1179,20 +1336,27 @@
       // Save inputs to localStorage
       localStorage.setItem('cp_url', urlInput.value.trim());
       localStorage.setItem('cp_username', usernameInput.value.trim());
-      localStorage.setItem('cp_archiveMode', mode);
       if (cookiesPathInput.value.trim()) {
         localStorage.setItem('cp_cookiesPath', cookiesPathInput.value.trim());
       }
 
       const headfulCheck = document.getElementById('headfulCheck');
-      const effectiveCookies = cookiesPathInput.value.trim() || autoDetectedCookiePath || '';
+      const engineMode = (includeMedia && includeDownloads && includeTranscripts)
+        ? 'all'
+        : (includeDownloads && !includeMedia && !includeTranscripts ? 'files' : 'json');
+
       const config = {
         url: urlInput.value.trim(),
         username: usernameInput.disabled ? '' : usernameInput.value.trim(),
         password: passwordInput.disabled ? '' : passwordInput.value.trim(),
         downloadPath: downloadPathInput.value,
         cookiesPath: effectiveCookies,
-        mode: mode,
+        mode: engineMode,
+        includeStructure,
+        includeDownloads,
+        includeTranscripts,
+        includeMedia,
+        audioOnly: isAudioOnly,
         headless: headfulCheck ? !headfulCheck.checked : true
       };
 
@@ -1262,31 +1426,19 @@
             if (btnCompleteRunDownload) {
               btnCompleteRunDownload.classList.remove('hidden');
               btnCompleteRunDownload.onclick = async () => {
-                try {
-                  const deps = await window.api.checkDependencies();
-                  if (!deps.allOk) {
-                    completeModal.classList.add('hidden');
-                    updateStatusUI('error', 'Missing dependencies');
-                    if (!deps.ytdlp.found && !deps.ffmpeg.found) {
-                      log('Missing dependencies: "yt-dlp" and "ffmpeg" are required to download course videos and audio.', 'error');
-                      log('Install: Run "winget install yt-dlp Gyan.FFmpeg" (restart app after), or place yt-dlp.exe and ffmpeg.exe into bin/ folder.', 'warning');
-                    } else if (!deps.ytdlp.found) {
-                      log('Missing dependency: "yt-dlp" is required to download video/audio streams.', 'error');
-                      log('Install: Run "winget install yt-dlp" (restart app after), or place yt-dlp.exe into bin/ folder.', 'warning');
-                    } else if (!deps.ffmpeg.found) {
-                      log('Missing dependency: "ffmpeg" is required for stream muxing (e.g. Vimeo/HLS) and audio extraction.', 'error');
-                      log('Install: Run "winget install Gyan.FFmpeg" (restart app after), or place ffmpeg.exe into bin/ folder.', 'warning');
-                    }
-                    return;
-                  }
-                } catch (e) { }
+                const needsFfmpeg = batPaths.some(b => !/_subs\.bat$/i.test(b));
+                const depsOk = await ensureRequiredDependencies(needsFfmpeg);
+                if (!depsOk) {
+                  completeModal.classList.add('hidden');
+                  return;
+                }
 
                 completeModal.classList.add('hidden');
                 for (let i = 0; i < batPaths.length; i++) {
                   const currentBat = batPaths[i];
                   const batName = currentBat.split(/[\\/]/).pop();
-                  log(`Starting in-app video download [${i + 1}/${batPaths.length}]: ${batName}`, 'info');
-                  updateStatusUI('downloading', `Downloading Videos [${i + 1}/${batPaths.length}]...`);
+                  log(`Starting in-app download [${i + 1}/${batPaths.length}]: ${batName}`, 'info');
+                  updateStatusUI('downloading', `Downloading [${i + 1}/${batPaths.length}]...`);
                   progressBar.style.width = '0%';
                   progressPercent.textContent = '0%';
                   try {
@@ -1308,7 +1460,7 @@
             if (window.lucide) lucide.createIcons();
           }
         } else {
-          log('All structure, lesson HTML, and materials saved. No videos to download for selected course(s).', 'info');
+          log('Backup completed for selected content layers.', 'info');
         }
       } else {
         if (!status || !status.isUnknownPlatform) {

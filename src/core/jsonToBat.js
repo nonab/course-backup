@@ -3,9 +3,14 @@ const path = require('path');
 const https = require('https');
 
 // Function to fetch JSON data from URL
-const fetchJsonFromUrl = (url) => {
+const fetchJsonFromUrl = (url, timeoutMs = 10000) => {
     return new Promise((resolve, reject) => {
-        https.get(url, (res) => {
+        const req = https.get(url, (res) => {
+            if (res.statusCode >= 400) {
+                res.resume();
+                reject(new Error(`HTTP ${res.statusCode}`));
+                return;
+            }
             let data = '';
             res.on('data', (chunk) => { data += chunk; });
             res.on('end', () => {
@@ -17,6 +22,9 @@ const fetchJsonFromUrl = (url) => {
             });
         }).on('error', (err) => {
             reject(new Error(`Failed to fetch JSON: ${err.message}`));
+        });
+        req.setTimeout(timeoutMs, () => {
+            req.destroy(new Error('Request timeout'));
         });
     });
 };
@@ -91,6 +99,13 @@ const ensureNumberPrefixes = (jsonData, inputFileName, options = {}) => {
     const legacyVideosDir = path.join(jsonDir, 'videos');
     const legacyAudioDir = path.join(jsonDir, 'audio');
     const legacyHtmlDir = path.join(jsonDir, 'html');
+    const dirFileCache = new Map();
+    const getDirFiles = (dir) => {
+        if (!dirFileCache.has(dir)) {
+            dirFileCache.set(dir, fs.existsSync(dir) ? fs.readdirSync(dir) : []);
+        }
+        return dirFileCache.get(dir);
+    };
 
     let lessonCounter = 0;
     let jsonModified = false;
@@ -140,6 +155,31 @@ const ensureNumberPrefixes = (jsonData, inputFileName, options = {}) => {
                                                     break;
                                                 } catch (err) {
                                                     console.error(`[jsonToBat] Failed to rename video "${oldName}": ${err.message}`);
+                                                }
+                                            }
+                                        }
+
+                                        // Subtitle / transcript files (.vtt / .srt / .txt)
+                                        const subBases = [`${oldSanitized}${suffix}`, `${oldRawSanitized}${suffix}`];
+                                        const dirFiles = getDirFiles(dir);
+                                        for (let fIdx = 0; fIdx < dirFiles.length; fIdx++) {
+                                            const existingFile = dirFiles[fIdx];
+                                            const matchedBase = subBases.find(base =>
+                                                existingFile.startsWith(`${base}.`) && /\.(vtt|srt|txt)$/i.test(existingFile)
+                                            );
+                                            if (!matchedBase) continue;
+                                            const subSuffix = existingFile.slice(matchedBase.length);
+                                            const oldSubPath = path.join(dir, existingFile);
+                                            const newSubName = `${newSanitized}${suffix}${subSuffix}`;
+                                            const newSubPath = path.join(jsonDir, newSubName);
+                                            if (fs.existsSync(oldSubPath) && oldSubPath !== newSubPath && !fs.existsSync(newSubPath)) {
+                                                try {
+                                                    fs.renameSync(oldSubPath, newSubPath);
+                                                    dirFiles[fIdx] = newSubName;
+                                                    renamedCount++;
+                                                    console.log(`[jsonToBat] Renamed subtitle: "${oldSubPath}" -> "${newSubName}"`);
+                                                } catch (err) {
+                                                    console.error(`[jsonToBat] Failed to rename subtitle "${existingFile}": ${err.message}`);
                                                 }
                                             }
                                         }
@@ -226,20 +266,106 @@ const ensureNumberPrefixes = (jsonData, inputFileName, options = {}) => {
     return jsonModified;
 };
 
-// Process a single JSON file
-const processJsonFile = async (inputFileName, displayName = null, options = {}) => {
-    // Normalize options if displayName is passed as options object or boolean
-    let audioOnly = false;
-    if (typeof displayName === 'object' && displayName !== null) {
-        options = displayName;
-        displayName = options.displayName || null;
+const extractWistiaId = (videoUrl, jsonUrl) => {
+    const sources = [videoUrl, jsonUrl].filter(u => typeof u === 'string' && u.length > 0);
+    for (const src of sources) {
+        const m = src.match(/wistia\.(?:com|net)\/embed\/(?:medias|iframe)\/([a-zA-Z0-9]+)/i)
+            || src.match(/wistia\.(?:com|net)\/medias\/([a-zA-Z0-9]+)/i);
+        if (m) return m[1];
     }
-    if (typeof options === 'boolean') {
-        audioOnly = options;
-    } else if (options && typeof options === 'object') {
-        audioOnly = !!(options.audioOnly || options.audio);
+    return null;
+};
+
+const filterWistiaCaptions = (captions, subLangs) => {
+    if (!Array.isArray(captions)) return [];
+    const withText = captions.filter(c => c && typeof c.text === 'string' && c.text.trim().length > 0);
+    if (!subLangs || subLangs === 'all') return withText;
+
+    const requested = String(subLangs)
+        .split(',')
+        .map(s => s.trim().toLowerCase())
+        .filter(Boolean);
+    if (!requested.length) return withText;
+
+    return withText.filter(c => {
+        const lang = String(c.language || '').trim().toLowerCase();
+        if (!lang) return false;
+        return requested.some(r => lang === r || lang.startsWith(r) || r.startsWith(lang));
+    });
+};
+
+const saveWistiaTranscripts = async (wistiaId, fileTitle, outDir, subLangs, wistiaCache) => {
+    const jsonUrl = `https://fast.wistia.com/embed/medias/${wistiaId}.json`;
+    let fetchedJson = wistiaCache.get(wistiaId);
+    if (fetchedJson === undefined) {
+        try {
+            fetchedJson = await fetchJsonFromUrl(jsonUrl);
+        } catch (err) {
+            console.warn(`[jsonToBat] Could not fetch Wistia metadata for ${wistiaId}: ${err.message}`);
+            fetchedJson = null;
+        }
+        wistiaCache.set(wistiaId, fetchedJson);
+    }
+    if (!fetchedJson) return 0;
+
+    const matching = filterWistiaCaptions(fetchedJson.media?.captions, subLangs);
+    if (!matching.length) return 0;
+
+    if (!fs.existsSync(outDir)) {
+        fs.mkdirSync(outDir, { recursive: true });
     }
 
+    let saved = 0;
+    for (const cap of matching) {
+        const langCode = sanitizeFileName(cap.language || 'und') || 'und';
+        const txtName = `${fileTitle}.${langCode}.txt`;
+        const txtPath = path.join(outDir, txtName);
+        fs.writeFileSync(txtPath, cap.text.trim() + '\n', 'utf8');
+        console.log(`[jsonToBat] Saved Wistia transcript: ${txtName}`);
+        saved++;
+    }
+    return saved;
+};
+
+const buildSubtitleFlags = ({ subtitles, subtitlesOnly, subLangs, subFormat }) => {
+    if (!subtitles && !subtitlesOnly) return '';
+    const langs = (subLangs || 'all').replace(/%/g, '%%');
+    let flags = ` --write-subs --write-auto-subs --sub-langs "${langs}"`;
+    if (subFormat && (subFormat === 'srt' || subFormat === 'vtt')) {
+        flags += ` --convert-subs ${subFormat}`;
+    }
+    if (subtitlesOnly) {
+        flags += ' --skip-download';
+    }
+    return flags;
+};
+
+const formatBackupItemEcho = (itemLabel) => `echo "[backup-item] ${String(itemLabel || '').replace(/"/g, "'")}"`;
+
+const cleanAndDeduplicateVideoUrls = (videoUrls) => {
+    const cleanVideoUrls = [];
+    if (!Array.isArray(videoUrls)) return cleanVideoUrls;
+    const seenKeys = new Set();
+    for (const rawUrl of videoUrls) {
+        if (!rawUrl || typeof rawUrl !== 'string') continue;
+        const unescaped = rawUrl.replace(/&amp;/g, '&').replace(/&#038;/g, '&').replace(/[–—]/g, '--');
+        try {
+            const uObj = new URL(unescaped);
+            const key = `${uObj.origin}${uObj.pathname}`.toLowerCase();
+            if (!seenKeys.has(key)) {
+                seenKeys.add(key);
+                cleanVideoUrls.push(unescaped);
+            }
+        } catch (e) {
+            if (!cleanVideoUrls.includes(unescaped)) {
+                cleanVideoUrls.push(unescaped);
+            }
+        }
+    }
+    return cleanVideoUrls;
+};
+
+const resolveJsonContext = (inputFileName, options = {}) => {
     let resolvedInput = inputFileName;
     try {
         if (fs.existsSync(resolvedInput)) {
@@ -251,37 +377,166 @@ const processJsonFile = async (inputFileName, displayName = null, options = {}) 
     const ext = path.extname(resolvedInput);
     const baseName = path.basename(resolvedInput, ext);
     const baseOutputFile = path.join(targetDir, baseName);
-    let outputFile;
-    if (audioOnly) {
-        outputFile = displayName
-            ? `${baseOutputFile}_${displayName}_audio.bat`
-            : `${baseOutputFile}_audio.bat`;
-    } else {
-        outputFile = displayName
-            ? `${baseOutputFile}_${displayName}.bat`
-            : `${baseOutputFile}.bat`;
-    }
 
-    // Read JSON data
-    let jsonData;
+    let jsonData = null;
     try {
         const rawData = fs.readFileSync(resolvedInput, 'utf8');
         jsonData = JSON.parse(rawData);
     } catch (error) {
         console.error(`Error reading or parsing file "${resolvedInput}": ${error.message}`);
-        return;
+        return null;
     }
 
-    // Detect lack of number prefixes and add them
     ensureNumberPrefixes(jsonData, resolvedInput, options);
+    return { resolvedInput, targetDir, baseOutputFile, jsonData };
+};
+
+const appendWistiaSubtitles = async ({ wistiaId, fileTitle, batchReferer = '', targetDir, subLangs = 'all', subFormat = null, wistiaCache, mediaCommands }) => {
+    if (!wistiaId) return 0;
+
+    let saved = 0;
+    if (!subFormat || subFormat === 'txt') {
+        saved = await saveWistiaTranscripts(wistiaId, fileTitle, targetDir, subLangs, wistiaCache);
+    } else if (!wistiaCache.has(wistiaId)) {
+        try {
+            const meta = await fetchJsonFromUrl(`https://fast.wistia.com/embed/medias/${wistiaId}.json`);
+            wistiaCache.set(wistiaId, meta);
+        } catch (_) {
+            wistiaCache.set(wistiaId, null);
+        }
+    }
+
+    const cachedMeta = wistiaCache.get(wistiaId);
+    const knownNoCaptions = !!(cachedMeta && cachedMeta.media && filterWistiaCaptions(cachedMeta.media.captions, subLangs).length === 0);
+    if (knownNoCaptions || subFormat === 'txt') {
+        return saved;
+    }
+
+    const refererFlag = batchReferer.length ? ` --referer "${batchReferer}"` : '';
+    const wistiaFlags = buildSubtitleFlags({
+        subtitles: true,
+        subtitlesOnly: true,
+        subLangs,
+        subFormat
+    });
+    mediaCommands.push(formatBackupItemEcho(`${fileTitle}.vtt`));
+    mediaCommands.push(`yt-dlp --newline --no-warnings --no-update${refererFlag} "https://fast.wistia.net/embed/iframe/${wistiaId}" -o "${fileTitle}.mp4"${wistiaFlags}`);
+    return saved;
+};
+
+const writeBatchScripts = (outputFile, mediaCommands) => {
+    const shOutputFile = outputFile.replace(/\.bat$/, '.sh');
+    const dlCommandsCount = mediaCommands.filter(c => /^\s*(curl|yt-dlp)\b/i.test(c)).length;
+
+    if (dlCommandsCount === 0) {
+        if (fs.existsSync(outputFile)) {
+            try { fs.unlinkSync(outputFile); } catch (e) { }
+        }
+        if (fs.existsSync(shOutputFile)) {
+            try { fs.unlinkSync(shOutputFile); } catch (e) { }
+        }
+        return { batPath: null, totalCommands: 0, videoCount: 0 };
+    }
+
+    const batchCommands = [
+        "@echo off",
+        "chcp 65001>nul",
+        '@cd /d "%~dp0"',
+        ...mediaCommands
+    ];
+
+    try {
+        fs.writeFileSync(outputFile, batchCommands.join('\r\n'), 'utf8');
+        console.log(`Batch file created: ${outputFile} (${dlCommandsCount} download task(s))`);
+
+        const shCommands = ['#!/usr/bin/env bash', 'set -e', 'cd "$(dirname "$0")"'];
+        for (const cmd of batchCommands) {
+            if (cmd.startsWith('chcp') || cmd.startsWith('mkdir') || cmd.startsWith('@')) continue;
+            shCommands.push(cmd);
+        }
+        fs.writeFileSync(shOutputFile, shCommands.join('\n'), 'utf8');
+        try { fs.chmodSync(shOutputFile, '755'); } catch (e) { }
+    } catch (error) {
+        console.error(`Error writing script files: ${error.message}`);
+    }
+
+    return { batPath: outputFile, totalCommands: dlCommandsCount, videoCount: dlCommandsCount };
+};
+
+const aggregateDirectory = async (directoryPath, processFn) => {
+    const aggregated = { batPaths: [], totalCommands: 0, videoCount: 0, transcriptFilesSaved: 0 };
+    try {
+        const entries = await fs.promises.readdir(directoryPath, { withFileTypes: true });
+        for (const entry of entries) {
+            const fullPath = path.join(directoryPath, entry.name);
+            if (entry.isDirectory()) {
+                const sub = await aggregateDirectory(fullPath, processFn);
+                aggregated.batPaths.push(...sub.batPaths);
+                aggregated.totalCommands += sub.totalCommands;
+                aggregated.videoCount += sub.videoCount;
+                aggregated.transcriptFilesSaved += sub.transcriptFilesSaved;
+            } else if (entry.isFile() && path.extname(entry.name).toLowerCase() === '.json' && !entry.name.includes("_tutorlms_import")) {
+                const res = await processFn(fullPath);
+                if (res) {
+                    if (res.batPath) aggregated.batPaths.push(res.batPath);
+                    aggregated.totalCommands += res.totalCommands || 0;
+                    aggregated.videoCount += res.videoCount || 0;
+                    aggregated.transcriptFilesSaved += res.transcriptFilesSaved || 0;
+                }
+            }
+        }
+    } catch (error) {
+        console.error(`Error reading directory "${directoryPath}": ${error.message}`);
+    }
+    return aggregated;
+};
+
+// Process a single JSON file
+const processJsonFile = async (inputFileName, displayName = null, options = {}) => {
+    // Normalize options if displayName is passed as options object or boolean
+    let audioOnly = false;
+    let subtitles = true;
+    let subtitlesOnly = false;
+    let subLangs = 'all';
+    let subFormat = null;
+
+    if (typeof displayName === 'object' && displayName !== null) {
+        options = displayName;
+        displayName = options.displayName || null;
+    }
+    if (typeof options === 'boolean') {
+        audioOnly = options;
+        subtitles = !audioOnly;
+    } else if (options && typeof options === 'object') {
+        audioOnly = !!(options.audioOnly || options.audio);
+        subtitlesOnly = !!(options.subtitlesOnly || options.subsOnly);
+        subtitles = options.subtitles !== undefined ? !!options.subtitles : (!audioOnly || subtitlesOnly);
+        if (options.subLangs) subLangs = String(options.subLangs).trim();
+        if (options.subFormat) subFormat = String(options.subFormat).trim().toLowerCase();
+    }
+    if (subtitlesOnly) {
+        const { processJsonFile: processTranscriptsFile } = require('./jsonToTranscripts');
+        return await processTranscriptsFile(inputFileName, displayName, options);
+    }
+
+    const ctx = resolveJsonContext(inputFileName, options);
+    if (!ctx) {
+        return { batPath: null, totalCommands: 0, videoCount: 0, transcriptFilesSaved: 0 };
+    }
+    const { targetDir, baseOutputFile, jsonData } = ctx;
+
+    const outputFile = audioOnly
+        ? (displayName ? `${baseOutputFile}_${displayName}_audio.bat` : `${baseOutputFile}_audio.bat`)
+        : (displayName ? `${baseOutputFile}_${displayName}.bat` : `${baseOutputFile}.bat`);
 
     // Prepare media download commands directly into the course root folder
     const mediaCommands = [];
     const mediaExt = audioOnly ? "mp3" : "mp4";
+    const wistiaCache = new Map();
+    let transcriptFilesSaved = 0;
 
-    let hasHtml = false;
     const processLesson = async (lesson) => {
-        const { title, "video url(s)": videoUrls, jsonUrl, html, referer } = lesson;
+        const { title, "video url(s)": videoUrls, jsonUrl, referer } = lesson;
 
         if (displayName && jsonUrl) {
             try {
@@ -291,11 +546,25 @@ const processJsonFile = async (inputFileName, displayName = null, options = {}) 
                     const asset = assets.find(asset => asset.display_name === displayName);
                     if (asset && asset.url) {
                         const sanitizedTitle = normalizeDashes(sanitizeFileName(title));
-                        mediaCommands.push(`echo [backup-item] ${sanitizedTitle}.${mediaExt}`);
+                        mediaCommands.push(formatBackupItemEcho(`${sanitizedTitle}.${mediaExt}`));
                         if (audioOnly) {
                             mediaCommands.push(`yt-dlp --newline --no-warnings --no-update --progress --console-title -x --audio-format mp3 --postprocessor-args "ExtractAudio:-stats" "${asset.url}" -o "${sanitizedTitle}.${mediaExt}" -N 4`);
                         } else {
                             mediaCommands.push(`curl "${asset.url}" -o "${sanitizedTitle}.${mediaExt}"`);
+                        }
+                        if (subtitles) {
+                            const wistiaId = extractWistiaId(null, jsonUrl);
+                            const batchReferer = (lesson.referer || referer || '').replace(/%/g, '%%');
+                            transcriptFilesSaved += await appendWistiaSubtitles({
+                                wistiaId,
+                                fileTitle: sanitizedTitle,
+                                batchReferer,
+                                targetDir,
+                                subLangs,
+                                subFormat,
+                                wistiaCache,
+                                mediaCommands
+                            });
                         }
                     }
                 }
@@ -303,27 +572,11 @@ const processJsonFile = async (inputFileName, displayName = null, options = {}) 
                 console.error(`Error fetching JSON from URL "${jsonUrl}": ${error.message}`);
             }
         } else if (videoUrls && videoUrls.length > 0) {
-            // Deduplicate URLs and clean HTML entities (&amp; -> &)
-            const cleanVideoUrls = [];
-            const seenKeys = new Set();
-            for (const rawUrl of videoUrls) {
-                if (!rawUrl || typeof rawUrl !== 'string') continue;
-                const unescaped = rawUrl.replace(/&amp;/g, '&').replace(/&#038;/g, '&').replace(/[–—]/g, '--');
-                try {
-                    const uObj = new URL(unescaped);
-                    const key = `${uObj.origin}${uObj.pathname}`.toLowerCase();
-                    if (!seenKeys.has(key)) {
-                        seenKeys.add(key);
-                        cleanVideoUrls.push(unescaped);
-                    }
-                } catch (e) {
-                    if (!cleanVideoUrls.includes(unescaped)) {
-                        cleanVideoUrls.push(unescaped);
-                    }
-                }
-            }
+            const cleanVideoUrls = cleanAndDeduplicateVideoUrls(videoUrls);
+            const handledWistiaIds = new Set();
 
-            cleanVideoUrls.forEach((videoUrl, index) => {
+            for (let index = 0; index < cleanVideoUrls.length; index++) {
+                const videoUrl = cleanVideoUrls[index];
                 const sanitizedTitle = sanitizeFileName(title);
                 const fileTitle = cleanVideoUrls.length > 1
                     ? `${sanitizedTitle} ${index + 1}`
@@ -332,6 +585,7 @@ const processJsonFile = async (inputFileName, displayName = null, options = {}) 
                 const batchReferer = (lesson.referer || referer || '').replace(/%/g, '%%');
                 // Escape % as %% for Windows batch files so cmd.exe doesn't expand them
                 const batchUrl = videoUrl.replace(/%/g, '%%');
+                const wistiaId = extractWistiaId(videoUrl, cleanVideoUrls.length === 1 ? jsonUrl : null);
 
                 if (audioOnly) {
                     // Audio-only commands using yt-dlp to extract and convert directly to MP3
@@ -340,11 +594,17 @@ const processJsonFile = async (inputFileName, displayName = null, options = {}) 
                     if (videoUrl.includes('vimeo') && !videoUrl.startsWith('https://player')) {
                         extraFlags += ' --cookies-from-browser firefox';
                     }
+                    if (subtitles && (videoUrl.includes('vimeo.com') || videoUrl.includes('youtube.com') || videoUrl.includes('youtu.be'))) {
+                        extraFlags += buildSubtitleFlags({ subtitles, subtitlesOnly: false, subLangs, subFormat });
+                    }
                     command = `yt-dlp --newline --no-warnings --no-update --progress --console-title -f "ba/b[height<=480]/b" -x --audio-format mp3 --postprocessor-args "ExtractAudio:-stats"${refererFlag}${extraFlags} "${batchUrl}" -o "${fileTitle}.${mediaExt}" -N 4`;
                 } else {
                     // Video commands
                     if (videoUrl.includes('youtube')) {
                         command = `yt-dlp --newline --no-warnings --no-update -S ext:mp4 "${batchUrl}" -o "${fileTitle}.mp4" -N 4`;
+                        if (subtitles) {
+                            command += buildSubtitleFlags({ subtitles, subtitlesOnly: false, subLangs, subFormat });
+                        }
                     } else if (videoUrl.includes('vimeo.com') || videoUrl.includes('mediadelivery.net/') || videoUrl.startsWith('https://player.hotmart.com/') || videoUrl.includes('.m3u8') || videoUrl.includes('skool.com') || videoUrl.includes('kaltura.com') || videoUrl.includes('learningspace.app') || videoUrl.includes('loom.com')) {
                         if (batchReferer.length) {
                             command = `yt-dlp --newline --no-warnings --no-update --referer "${batchReferer}" "${batchUrl}" -o "${fileTitle}.mp4" -N 4`;
@@ -353,6 +613,9 @@ const processJsonFile = async (inputFileName, displayName = null, options = {}) 
                         }
                         if (videoUrl.includes('vimeo') && !videoUrl.startsWith('https://player')) {
                             command += ' --cookies-from-browser firefox';
+                        }
+                        if (subtitles && videoUrl.includes('vimeo.com')) {
+                            command += buildSubtitleFlags({ subtitles, subtitlesOnly: false, subLangs, subFormat });
                         }
                     } else {
                         // Handle direct URLs with curl (videos and audios)
@@ -367,10 +630,43 @@ const processJsonFile = async (inputFileName, displayName = null, options = {}) 
                         }
                     }
                 }
-                const targetExt = audioOnly ? mediaExt : (videoUrl.match(/\.(mp3|m4a|wav|aac|ogg)(?:[?#]|$)/i)?.[1]?.toLowerCase() || 'mp4');
-                mediaCommands.push(`echo [backup-item] ${fileTitle}.${targetExt}`);
-                mediaCommands.push(command);
-            });
+
+                if (command) {
+                    const targetExt = audioOnly ? mediaExt : (videoUrl.match(/\.(mp3|m4a|wav|aac|ogg)(?:[?#]|$)/i)?.[1]?.toLowerCase() || 'mp4');
+                    mediaCommands.push(formatBackupItemEcho(`${fileTitle}.${targetExt}`));
+                    mediaCommands.push(command);
+                }
+
+                if (subtitles && wistiaId && !handledWistiaIds.has(wistiaId)) {
+                    handledWistiaIds.add(wistiaId);
+                    transcriptFilesSaved += await appendWistiaSubtitles({
+                        wistiaId,
+                        fileTitle,
+                        batchReferer,
+                        targetDir,
+                        subLangs,
+                        subFormat,
+                        wistiaCache,
+                        mediaCommands
+                    });
+                }
+            }
+        } else if (jsonUrl && subtitles) {
+            const wistiaId = extractWistiaId(null, jsonUrl);
+            if (wistiaId) {
+                const fileTitle = sanitizeFileName(title);
+                const batchReferer = (lesson.referer || referer || '').replace(/%/g, '%%');
+                transcriptFilesSaved += await appendWistiaSubtitles({
+                    wistiaId,
+                    fileTitle,
+                    batchReferer,
+                    targetDir,
+                    subLangs,
+                    subFormat,
+                    wistiaCache,
+                    mediaCommands
+                });
+            }
         }
     };
 
@@ -382,48 +678,8 @@ const processJsonFile = async (inputFileName, displayName = null, options = {}) 
         }
     }
 
-    const shOutputFile = outputFile.replace(/\.bat$/, '.sh');
-
-    // Count actual media download commands
-    const dlCommandsCount = mediaCommands.filter(c => /^\s*(curl|yt-dlp)\b/i.test(c)).length;
-
-    if (dlCommandsCount === 0) {
-        // No video or audio downloads required for this course!
-        // Clean up any stale empty batch/sh file if it was previously created
-        if (fs.existsSync(outputFile)) {
-            try { fs.unlinkSync(outputFile); } catch (e) { }
-        }
-        if (fs.existsSync(shOutputFile)) {
-            try { fs.unlinkSync(shOutputFile); } catch (e) { }
-        }
-        return { batPath: null, totalCommands: 0, videoCount: 0 };
-    }
-
-    const batchCommands = [
-        "chcp 65001>nul",
-        '@cd /d "%~dp0"',
-        ...mediaCommands
-    ];
-
-    // Write batch file (.bat) and shell script (.sh)
-    try {
-        fs.writeFileSync(outputFile, batchCommands.join('\r\n'), 'utf8');
-        console.log(`Batch file created: ${outputFile} (${dlCommandsCount} video downloads)`);
-
-        // Also generate .sh script for Linux / macOS
-        const shOutputFile = outputFile.replace(/\.bat$/, '.sh');
-        const shCommands = ['#!/usr/bin/env bash', 'set -e', 'cd "$(dirname "$0")"'];
-        for (const cmd of batchCommands) {
-            if (cmd.startsWith('chcp') || cmd.startsWith('mkdir') || cmd.startsWith('@cd')) continue;
-            shCommands.push(cmd);
-        }
-        fs.writeFileSync(shOutputFile, shCommands.join('\n'), 'utf8');
-        try { fs.chmodSync(shOutputFile, '755'); } catch (e) { }
-    } catch (error) {
-        console.error(`Error writing script files: ${error.message}`);
-    }
-
-    return { batPath: outputFile, totalCommands: dlCommandsCount, videoCount: dlCommandsCount };
+    const written = writeBatchScripts(outputFile, mediaCommands);
+    return { ...written, transcriptFilesSaved };
 };
 
 // Process all JSON files in a directory
@@ -434,32 +690,33 @@ const processDirectory = async (directoryPath, displayName = null, options = {})
         displayName = options.displayName || null;
     }
 
-    try {
-        const entries = await fs.promises.readdir(directoryPath, { withFileTypes: true });
-
-        for (const entry of entries) {
-            const fullPath = path.join(directoryPath, entry.name);
-
-            if (entry.isDirectory()) {
-                // If it's a directory, process it recursively
-                await processDirectory(fullPath, displayName, options);
-            } else if (entry.isFile() && path.extname(entry.name).toLowerCase() === '.json' && !entry.name.includes("_tutorlms_import")) {
-                // If it's a JSON file, process it
-                await processJsonFile(fullPath, displayName, options);
-            }
-        }
-    } catch (error) {
-        console.error(`Error reading directory "${directoryPath}": ${error.message}`);
+    if (options && (options.subtitlesOnly || options.subsOnly)) {
+        const { processDirectory: processTranscriptsDirectory } = require('./jsonToTranscripts');
+        return await processTranscriptsDirectory(directoryPath, displayName, options);
     }
+
+    return await aggregateDirectory(directoryPath, (fullPath) => processJsonFile(fullPath, displayName, options));
 };
 
 module.exports = {
     processJsonFile,
     processDirectory,
     fetchJsonFromUrl,
+    normalizeDashes,
+    sanitizeFileName,
     ensureNumberPrefixes,
     hasProperNumberPrefix,
     cleanOldPrefix,
+    extractWistiaId,
+    filterWistiaCaptions,
+    saveWistiaTranscripts,
+    buildSubtitleFlags,
+    formatBackupItemEcho,
+    cleanAndDeduplicateVideoUrls,
+    resolveJsonContext,
+    appendWistiaSubtitles,
+    writeBatchScripts,
+    aggregateDirectory,
 };
 
 // Allow script execution directly
@@ -467,14 +724,31 @@ if (require.main === module) {
     const rawArgs = process.argv.slice(2);
     const audioOnly = rawArgs.some(arg => arg === '--audio' || arg === '-a' || arg === '--audio-only');
     const noNumbering = rawArgs.some(arg => arg === '--no-numbering' || arg === '--no-prefix');
-    const filteredArgs = rawArgs.filter(arg => !arg.startsWith('--audio') && arg !== '-a' && arg !== '--no-numbering' && arg !== '--no-prefix');
+    const subtitlesOnly = rawArgs.some(arg => arg === '--subs-only');
+    let subtitles = !audioOnly || subtitlesOnly;
+    let subLangs = 'all';
+    let subFormat = null;
+
+    rawArgs.forEach(arg => {
+        if (arg === '--no-subs' || arg === '--no-subtitles') {
+            subtitles = false;
+        } else if (arg === '--subs' || arg === '--subtitles') {
+            subtitles = true;
+        } else if (arg.startsWith('--sub-langs=')) {
+            subLangs = arg.slice('--sub-langs='.length).trim() || 'all';
+        } else if (arg.startsWith('--sub-format=')) {
+            subFormat = arg.slice('--sub-format='.length).trim().toLowerCase() || null;
+        }
+    });
+
+    const filteredArgs = rawArgs.filter(arg => !arg.startsWith('-') && arg !== '-a');
 
     const inputPath = filteredArgs[0];
     const displayName = filteredArgs[1] || null;
 
     if (!inputPath) {
         console.error('Error: No input JSON file or directory provided.');
-        console.log('Usage: node jsonToBat.js <input.json|directory> [display_name] [--audio] [--no-numbering]');
+        console.log('Usage: node jsonToBat.js <input.json|directory> [display_name] [--audio] [--no-numbering] [--no-subs] [--subs-only] [--sub-langs=all] [--sub-format=srt|vtt|txt]');
         process.exit(1);
     }
 
@@ -484,7 +758,7 @@ if (require.main === module) {
             process.exit(1);
         }
 
-        const options = { audioOnly, noNumbering };
+        const options = { audioOnly, noNumbering, subtitles, subtitlesOnly, subLangs, subFormat };
 
         if (stats.isFile()) {
             await processJsonFile(inputPath, displayName, options);
