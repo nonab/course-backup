@@ -11,7 +11,8 @@ const {
     sanitizeFileName,
     cleanAndDeduplicateVideoUrls,
     extractWistiaId,
-    normalizeVimeoUrl
+    normalizeVimeoUrl,
+    hasExistingTranscriptOnDisk
 } = require('./jsonToBat');
 
 const TRANSCRIPT_EXTS = ['txt', 'vtt', 'srt'];
@@ -185,31 +186,8 @@ async function findWhisperDependencies(overrides = {}) {
     };
 }
 
-function isMismatchedAutogenSub(suffix, targetLang) {
-    const cleanTarget = String(targetLang || '').trim().toLowerCase();
-    if (!cleanTarget || cleanTarget === 'auto') return false;
-    if (!/(?:-|_)autogen\.(?:vtt|srt)$/i.test(suffix)) return false;
-
-    const m = suffix.match(/(?:^|\.)([a-z]{2,3})(?:-[^.]+)?(?:-|_)autogen\.(?:vtt|srt)$/i);
-    if (!m) return false;
-    const subLang = m[1].toLowerCase();
-    return subLang !== cleanTarget;
-}
-
 function hasExistingTranscript(dirFiles, targetDir, fileTitle, lang = 'auto') {
-    const pattern = new RegExp(`^${escapeRegExp(fileTitle)}(\\.[^/\\\\]+)?\\.(?:${TRANSCRIPT_EXTS.join('|')})$`, 'i');
-    for (const file of dirFiles) {
-        if (!pattern.test(file)) continue;
-        const suffix = file.slice(fileTitle.length);
-        if (isMismatchedAutogenSub(suffix, lang)) continue;
-        try {
-            const stats = fs.statSync(path.join(targetDir, file));
-            if (stats.isFile() && stats.size > 0) {
-                return true;
-            }
-        } catch (_) { }
-    }
-    return false;
+    return hasExistingTranscriptOnDisk(dirFiles, targetDir, fileTitle, lang);
 }
 
 function findExistingMediaFile(targetDir, fileTitle) {

@@ -1,6 +1,6 @@
 {
   "name": "course-backup",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "description": "Content Portability & Course Migration Tool for Creators & Educators",
   "main": "src/desktop/main.js",
   "bin": {

@@ -786,10 +786,13 @@ class CourseBackupEngine extends EventEmitter {
                 if (this.includeMedia || this.includeTranscripts) {
                     const subsOnly = this.includeTranscripts && !this.includeMedia;
                     const batResult = subsOnly
-                        ? await jsonToTranscripts.processDirectory(courseDir, null, {})
+                        ? await jsonToTranscripts.processDirectory(courseDir, null, {
+                            whisperLang: this.localWhisper ? this.whisperLang : null
+                        })
                         : await jsonToBat.processDirectory(courseDir, null, {
                             audioOnly: this.isAudioOnly,
-                            subtitles: this.includeTranscripts
+                            subtitles: this.includeTranscripts,
+                            whisperLang: this.localWhisper ? this.whisperLang : null
                         });
                     if (batResult && batResult.transcriptFilesSaved > 0) {
                         this.log(`Saved ${batResult.transcriptFilesSaved} native transcript file(s) (.txt).`, 'success');

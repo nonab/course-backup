@@ -3,6 +3,9 @@ const {
     sanitizeFileName,
     extractWistiaId,
     buildSubtitleFlags,
+    isMismatchedAutogenSub,
+    hasExistingTranscriptOnDisk,
+    probeVideoSubtitleProfile,
     formatBackupItemEcho,
     cleanAndDeduplicateVideoUrls,
     resolveJsonContext,
@@ -40,11 +43,31 @@ const processJsonFile = async (inputFileName, displayName = null, options = {}) 
         ? `${baseOutputFile}_${displayName}_subs.bat`
         : `${baseOutputFile}_subs.bat`;
 
+    const skipExisting = options.skipExisting !== false;
+    const whisperLang = options.whisperLang ? String(options.whisperLang).trim() : null;
+    const dirFiles = (targetDir && fs.existsSync(targetDir)) ? fs.readdirSync(targetDir) : [];
+
     const transcriptCommands = [];
     const wistiaCache = new Map();
     const targetSubExt = (subFormat === 'srt' || subFormat === 'vtt') ? subFormat : 'vtt';
     let transcriptFilesSaved = 0;
     let lessonsChecked = 0;
+    let vimeoProbeState = null; // { audioLang, onlyMismatchedAutogen }
+
+    const ensureVimeoProbe = async (videoUrl, referer) => {
+        if (vimeoProbeState !== null || options.skipProbe) return vimeoProbeState;
+        const probe = await probeVideoSubtitleProfile(videoUrl, referer, whisperLang);
+        vimeoProbeState = probe || { audioLang: (whisperLang && whisperLang !== 'auto') ? whisperLang : null, onlyMismatchedAutogen: false };
+        if (vimeoProbeState.onlyMismatchedAutogen) {
+            console.log(`[jsonToTranscripts] Skipping Vimeo auto-subtitles ([${(vimeoProbeState.subKeys || []).join(', ')}]) because they do not match course/audio language (${whisperLang || vimeoProbeState.audioLang}).`);
+        }
+        return vimeoProbeState;
+    };
+
+    const getEffectiveLang = () => {
+        if (whisperLang && whisperLang !== 'auto') return whisperLang;
+        return vimeoProbeState?.audioLang || 'auto';
+    };
 
     const processLesson = async (lesson) => {
         if (!lesson || typeof lesson !== 'object') return;
@@ -58,6 +81,9 @@ const processJsonFile = async (inputFileName, displayName = null, options = {}) 
             const wistiaId = extractWistiaId(null, jsonUrl);
             if (!wistiaId) return;
             const fileTitle = sanitizeFileName(title);
+            if (skipExisting && hasExistingTranscriptOnDisk(dirFiles, targetDir, fileTitle, getEffectiveLang())) {
+                return;
+            }
             transcriptFilesSaved += await appendWistiaSubtitles({
                 wistiaId,
                 fileTitle,
@@ -86,29 +112,54 @@ const processJsonFile = async (inputFileName, displayName = null, options = {}) 
             if (wistiaId) {
                 if (!handledWistiaIds.has(wistiaId)) {
                     handledWistiaIds.add(wistiaId);
-                    transcriptFilesSaved += await appendWistiaSubtitles({
-                        wistiaId,
-                        fileTitle,
-                        batchReferer,
-                        targetDir,
-                        subLangs,
-                        subFormat,
-                        wistiaCache,
-                        mediaCommands: transcriptCommands
-                    });
+                    if (!(skipExisting && hasExistingTranscriptOnDisk(dirFiles, targetDir, fileTitle, getEffectiveLang()))) {
+                        transcriptFilesSaved += await appendWistiaSubtitles({
+                            wistiaId,
+                            fileTitle,
+                            batchReferer,
+                            targetDir,
+                            subLangs,
+                            subFormat,
+                            wistiaCache,
+                            mediaCommands: transcriptCommands
+                        });
+                    }
                 }
                 continue;
             }
 
             if (subFormat === 'txt') continue;
 
+            if (skipExisting && hasExistingTranscriptOnDisk(dirFiles, targetDir, fileTitle, getEffectiveLang())) {
+                continue;
+            }
+
             if (videoUrl.includes('vimeo.com')) {
+                const probe = await ensureVimeoProbe(videoUrl, lesson.referer || referer || '');
+                if (probe && probe.onlyMismatchedAutogen && subLangs.toLowerCase() === 'all') {
+                    continue;
+                }
+                const targetLang = getEffectiveLang();
                 const refererFlag = batchReferer.length ? ` --referer "${batchReferer}"` : '';
-                const subFlags = buildSubtitleFlags({ subtitles: true, subtitlesOnly: true, subLangs, subFormat });
+                const subFlags = buildSubtitleFlags({
+                    subtitles: true,
+                    subtitlesOnly: true,
+                    subLangs,
+                    subFormat,
+                    targetLang: targetLang !== 'auto' ? targetLang : null,
+                    excludeMismatchedAutogen: targetLang !== 'auto'
+                });
                 transcriptCommands.push(formatBackupItemEcho(`${fileTitle}.${targetSubExt}`));
                 transcriptCommands.push(`yt-dlp --newline --no-warnings --no-update${refererFlag} "${batchUrl}" -o "${fileTitle}.mp4"${subFlags}`);
             } else if (videoUrl.includes('youtube.com') || videoUrl.includes('youtu.be')) {
-                const subFlags = buildSubtitleFlags({ subtitles: true, subtitlesOnly: true, subLangs, subFormat });
+                const targetLang = getEffectiveLang();
+                const subFlags = buildSubtitleFlags({
+                    subtitles: true,
+                    subtitlesOnly: true,
+                    subLangs,
+                    subFormat,
+                    targetLang: targetLang !== 'auto' ? targetLang : null
+                });
                 transcriptCommands.push(formatBackupItemEcho(`${fileTitle}.${targetSubExt}`));
                 transcriptCommands.push(`yt-dlp --newline --no-warnings --no-update "${batchUrl}" -o "${fileTitle}.mp4"${subFlags}`);
             }

@@ -690,14 +690,18 @@ ipcMain.on('start-from-json', async (event, data) => {
       let result;
       if (subsOnly) {
         const { processJsonFile: processTranscriptsFile } = require('../core/jsonToTranscripts');
-        result = await processTranscriptsFile(jsonPath, null, { outputDir: targetDir });
+        result = await processTranscriptsFile(jsonPath, null, {
+          outputDir: targetDir,
+          whisperLang: localWhisper ? (whisperLang || 'pl') : null
+        });
         lessonsChecked = result?.lessonsChecked || 0;
       } else {
         const { processJsonFile } = require('../core/jsonToBat');
         result = await processJsonFile(jsonPath, null, {
           audioOnly: !!audioOnly,
           subtitles: !!wantTranscripts,
-          outputDir: targetDir
+          outputDir: targetDir,
+          whisperLang: localWhisper ? (whisperLang || 'pl') : null
         });
       }
       transcriptFilesSaved = result?.transcriptFilesSaved || 0;
