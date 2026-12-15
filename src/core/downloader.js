@@ -180,9 +180,12 @@ async function checkTool(name) {
     ].filter(Boolean);
 
     for (const p of localCandidates) {
-        if (fs.existsSync(p)) {
-            return { found: true, path: p, source: 'local' };
-        }
+        try {
+            if (fs.statSync(p).isFile()) {
+                if (!isWin) fs.accessSync(p, fs.constants.X_OK);
+                return { found: true, path: p, source: 'local' };
+            }
+        } catch (_) { }
     }
 
     // 2. Check system PATH via where.exe (Windows) or which (Unix)

@@ -18,6 +18,37 @@ const {
 const TRANSCRIPT_EXTS = ['txt', 'vtt', 'srt'];
 const MEDIA_EXTS = ['mp4', 'mkv', 'webm', 'mov', 'm4a', 'mp3', 'wav', 'opus', 'aac'];
 
+function isRegularFile(filePath) {
+    if (!filePath) return false;
+    try {
+        return fs.statSync(filePath).isFile();
+    } catch (_) {
+        return false;
+    }
+}
+
+function isExecutableFile(filePath) {
+    if (!isRegularFile(filePath)) return false;
+    if (process.platform === 'win32') return true;
+    try {
+        fs.accessSync(filePath, fs.constants.X_OK);
+        return true;
+    } catch (_) {
+        return false;
+    }
+}
+
+function normalizeOutputFormats(formats) {
+    const allowed = new Set(['txt', 'srt', 'vtt']);
+    if (!Array.isArray(formats) || formats.length === 0) {
+        return ['txt', 'srt'];
+    }
+    const clean = Array.from(new Set(
+        formats.map(f => String(f || '').trim().toLowerCase()).filter(f => allowed.has(f))
+    ));
+    return clean.length > 0 ? clean : ['txt', 'srt'];
+}
+
 function escapeRegExp(str) {
     return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -65,9 +96,9 @@ async function findWhisperDependencies(overrides = {}) {
 
     // 1. Resolve Whisper binary
     let binaryPath = null;
-    if (overrides.whisperBinary && fs.existsSync(overrides.whisperBinary)) {
+    if (overrides.whisperBinary && isExecutableFile(overrides.whisperBinary)) {
         binaryPath = overrides.whisperBinary;
-    } else if (process.env.WHISPER_CPP_BIN && fs.existsSync(process.env.WHISPER_CPP_BIN)) {
+    } else if (process.env.WHISPER_CPP_BIN && isExecutableFile(process.env.WHISPER_CPP_BIN)) {
         binaryPath = process.env.WHISPER_CPP_BIN;
     }
 
@@ -106,7 +137,7 @@ async function findWhisperDependencies(overrides = {}) {
         }
 
         for (const candidate of binaryCandidates) {
-            if (fs.existsSync(candidate)) {
+            if (isExecutableFile(candidate)) {
                 binaryPath = candidate;
                 break;
             }
@@ -124,17 +155,24 @@ async function findWhisperDependencies(overrides = {}) {
 
     // 2. Resolve GGML model file
     let modelPath = null;
-    if (overrides.modelPath && fs.existsSync(overrides.modelPath)) {
+    if (overrides.modelPath && isRegularFile(overrides.modelPath)) {
         modelPath = overrides.modelPath;
-    } else if (process.env.WHISPER_MODEL_PATH && fs.existsSync(process.env.WHISPER_MODEL_PATH)) {
+    } else if (process.env.WHISPER_MODEL_PATH && isRegularFile(process.env.WHISPER_MODEL_PATH)) {
         modelPath = process.env.WHISPER_MODEL_PATH;
     }
 
     if (!modelPath) {
         const modelDirs = [];
+        let realBinModels = [];
         if (binaryPath && path.isAbsolute(binaryPath)) {
             const binDir = path.dirname(binaryPath);
             modelDirs.push(binDir, path.join(binDir, 'models'));
+            try {
+                const realBinDir = path.dirname(fs.realpathSync(binaryPath));
+                if (realBinDir !== binDir) {
+                    realBinModels = [realBinDir, path.join(realBinDir, 'models'), path.resolve(realBinDir, '../../models')];
+                }
+            } catch (_) { }
         }
         for (const base of baseDirs) {
             modelDirs.push(
@@ -146,6 +184,7 @@ async function findWhisperDependencies(overrides = {}) {
                 path.join(base, 'bin')
             );
         }
+        modelDirs.push(...realBinModels);
         if (isWin) {
             modelDirs.push('C:\\soft\\whisper', 'C:\\soft\\whisper\\models', 'C:\\soft');
         } else {
@@ -157,19 +196,27 @@ async function findWhisperDependencies(overrides = {}) {
             );
         }
 
-        const discoveredModels = [];
+        // Prefer models in higher-priority local directories (e.g. bin/whisper/) over external fallback dirs
         for (const dir of Array.from(new Set(modelDirs))) {
             if (!fs.existsSync(dir)) continue;
+            const dirModels = [];
             try {
                 const entries = fs.readdirSync(dir, { withFileTypes: true });
                 for (const entry of entries) {
-                    if (entry.isFile() && /^ggml-.*\.bin$/i.test(entry.name)) {
-                        discoveredModels.push(path.join(dir, entry.name));
+                    if (!/^ggml-.*\.bin$/i.test(entry.name)) continue;
+                    // Dirent.isFile() is false for symlinks; follow symlink via statSync
+                    if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+                    const candidateModelPath = path.join(dir, entry.name);
+                    if (isRegularFile(candidateModelPath)) {
+                        dirModels.push(candidateModelPath);
                     }
                 }
             } catch (_) { }
+            if (dirModels.length > 0) {
+                modelPath = pickBestModel(dirModels);
+                break;
+            }
         }
-        modelPath = pickBestModel(discoveredModels);
     }
 
     return {
@@ -252,7 +299,9 @@ function auditMissingTranscripts(jsonPath, targetDir, options = {}) {
             videoUrl,
             referer: referer || '',
             localMediaPath,
-            outTxtPath
+            outTxtPath,
+            outSrtPath: path.join(targetDir, `${fileTitle}.srt`),
+            outVttPath: path.join(targetDir, `${fileTitle}.vtt`)
         });
     };
 
@@ -392,7 +441,7 @@ function resolveToolExecutable(toolRes, fallbackName) {
 }
 
 /**
- * Generates .txt transcripts locally using whisper-cli.exe (whisper.cpp) + ffmpeg + yt-dlp
+ * Generates .txt and .srt transcripts locally using whisper-cli (whisper.cpp) + ffmpeg + yt-dlp
  * for all lessons missing native platform subtitles, deleting temporary audio after each item.
  */
 async function runLocalTranscription(jsonPath, targetDir, options = {}) {
@@ -401,6 +450,7 @@ async function runLocalTranscription(jsonPath, targetDir, options = {}) {
     const onStatus = options.onStatus || (() => {});
     const lang = (options.lang || 'pl').trim() || 'pl';
     const signal = options.signal || null;
+    const formats = normalizeOutputFormats(options.formats);
 
     const audit = auditMissingTranscripts(jsonPath, targetDir, { lang });
     if (audit.totalVideoItems === 0) {
@@ -446,8 +496,20 @@ async function runLocalTranscription(jsonPath, targetDir, options = {}) {
 
     const total = audit.missingItems.length;
     const whisperBinDir = path.dirname(whisperDeps.binary.path);
-    const hasVulkanBackend = ['ggml-vulkan.dll', 'libggml-vulkan.so', 'ggml-vulkan.so']
-        .some(name => fs.existsSync(path.join(whisperBinDir, name)));
+    const whisperLibDirs = [whisperBinDir];
+    try {
+        const realBinDir = path.dirname(fs.realpathSync(whisperDeps.binary.path));
+        if (realBinDir && !whisperLibDirs.includes(realBinDir)) {
+            whisperLibDirs.push(realBinDir);
+        }
+    } catch (_) { }
+    const hasVulkanBackend = whisperLibDirs.some(dir => {
+        try {
+            return fs.readdirSync(dir).some(name => /^(?:lib)?ggml-vulkan\.(?:dll|so(?:\.\d+)*)$/i.test(name));
+        } catch (_) {
+            return false;
+        }
+    });
     const fallbackChain = hasVulkanBackend ? ['default', 'no-coopmat', 'cpu'] : ['default', 'cpu'];
     let preferredMode = 'default';
 
@@ -459,10 +521,12 @@ async function runLocalTranscription(jsonPath, targetDir, options = {}) {
 
     const buildSpawnEnv = (extra = {}) => {
         const baseEnv = { ...process.env, ...extra };
-        if (process.platform !== 'win32' && path.isAbsolute(whisperBinDir)) {
+        const absLibDirs = whisperLibDirs.filter(d => path.isAbsolute(d));
+        if (process.platform !== 'win32' && absLibDirs.length > 0) {
+            const prefix = absLibDirs.join(':');
             baseEnv.LD_LIBRARY_PATH = baseEnv.LD_LIBRARY_PATH
-                ? `${whisperBinDir}:${baseEnv.LD_LIBRARY_PATH}`
-                : whisperBinDir;
+                ? `${prefix}:${baseEnv.LD_LIBRARY_PATH}`
+                : prefix;
         }
         return baseEnv;
     };
@@ -508,7 +572,7 @@ async function runLocalTranscription(jsonPath, targetDir, options = {}) {
             const tempMp3Path = path.join(tmpDir, `${asciiKey}.mp3`);
             const tempWavPath = path.join(tmpDir, `${asciiKey}.wav`);
             const tempOutBase = path.join(tmpDir, `${asciiKey}_out`);
-            const tempOutTxt = `${tempOutBase}.txt`;
+            const tempOutFiles = formats.flatMap(ext => [`${tempOutBase}.${ext}`, `${tempWavPath}.${ext}`]);
 
             onStatus('downloading', `Transcribing (${i + 1}/${total})...`);
             onLog(`${label} Preparing: ${item.fileTitle}`, 'info');
@@ -533,7 +597,10 @@ async function runLocalTranscription(jsonPath, targetDir, options = {}) {
                     await runProcess(ytdlpExe, ytdlpArgs, { cwd: tmpDir, signal });
                     audioSource = fs.existsSync(tempMp3Path) ? tempMp3Path : null;
                     if (!audioSource) {
-                        const fallbackAudio = fs.readdirSync(tmpDir).find(f => f.startsWith(`${asciiKey}.`) && !f.endsWith('.wav') && !f.endsWith('.txt'));
+                        const fallbackAudio = fs.readdirSync(tmpDir).find(f =>
+                            f.startsWith(`${asciiKey}.`) &&
+                            !/\.(?:wav|txt|srt|vtt)$/i.test(f)
+                        );
                         if (fallbackAudio) audioSource = path.join(tmpDir, fallbackAudio);
                     }
                     if (!audioSource || !fs.existsSync(audioSource)) {
@@ -561,36 +628,55 @@ async function runLocalTranscription(jsonPath, targetDir, options = {}) {
 
                 if (signal && signal.aborted) break;
 
-                // 3. Run whisper-cli.exe to ASCII temp output path, then move to target UTF-8 path
+                // 3. Run whisper-cli to ASCII temp output path, then write target UTF-8 files
                 const threads = getOptimalCpuThreads(options.threads);
                 onLog(`${label} Transcribing (${lang}, ${threads} threads): ${item.fileTitle}...`, 'info');
-                const altWavTxt = `${tempWavPath}.txt`;
+                const includeTimestamps = formats.includes('srt') || formats.includes('vtt');
+                const formatFlags = [];
+                if (formats.includes('txt')) formatFlags.push('-otxt');
+                if (formats.includes('srt')) formatFlags.push('-osrt');
+                if (formats.includes('vtt')) formatFlags.push('-ovtt');
                 const whisperArgs = [
                     '-m', whisperDeps.model.path,
                     '-l', lang,
                     '-t', String(threads),
-                    '-nt',
-                    '-otxt',
+                    ...(includeTimestamps ? [] : ['-nt']),
+                    ...formatFlags,
                     '-of', tempOutBase,
                     '-f', tempWavPath
                 ];
-                await invokeWhisper(whisperArgs, [tempOutTxt, altWavTxt], label);
+                await invokeWhisper(whisperArgs, tempOutFiles, label);
 
-                const producedTxt = fs.existsSync(tempOutTxt)
-                    ? tempOutTxt
-                    : (fs.existsSync(altWavTxt) ? altWavTxt : null);
+                const destMap = {
+                    txt: item.outTxtPath || path.join(targetDir, `${item.fileTitle}.txt`),
+                    srt: item.outSrtPath || path.join(targetDir, `${item.fileTitle}.srt`),
+                    vtt: item.outVttPath || path.join(targetDir, `${item.fileTitle}.vtt`)
+                };
+                const savedNames = [];
+                let anyEmptyWarning = false;
+                for (const ext of formats) {
+                    const primaryOut = `${tempOutBase}.${ext}`;
+                    const altOut = `${tempWavPath}.${ext}`;
+                    const producedFile = fs.existsSync(primaryOut)
+                        ? primaryOut
+                        : (fs.existsSync(altOut) ? altOut : null);
+                    if (!producedFile) continue;
 
-                if (!producedTxt) {
-                    throw new Error('whisper-cli did not create an output .txt file.');
+                    const content = fs.readFileSync(producedFile, 'utf8').trim();
+                    if (!content && !anyEmptyWarning) {
+                        anyEmptyWarning = true;
+                        onLog(`${label} Warning: Empty transcript produced for "${item.fileTitle}".`, 'warning');
+                    }
+                    fs.writeFileSync(destMap[ext], (content ? content + '\n' : ''), 'utf8');
+                    savedNames.push(path.basename(destMap[ext]));
                 }
 
-                const textContent = fs.readFileSync(producedTxt, 'utf8').trim();
-                if (!textContent) {
-                    onLog(`${label} Warning: Empty transcript produced for "${item.fileTitle}".`, 'warning');
+                if (savedNames.length === 0) {
+                    throw new Error(`whisper-cli did not create output file(s) (${formats.map(f => `.${f}`).join(', ')}).`);
                 }
-                fs.writeFileSync(item.outTxtPath, (textContent ? textContent + '\n' : ''), 'utf8');
+
                 generated++;
-                onLog(`${label} ✔ Saved ${path.basename(item.outTxtPath)}`, 'success');
+                onLog(`${label} ✔ Saved ${savedNames.join(' + ')}`, 'success');
             } catch (err) {
                 if (signal && signal.aborted || /cancelled/i.test(err.message)) {
                     throw err;
@@ -603,8 +689,7 @@ async function runLocalTranscription(jsonPath, targetDir, options = {}) {
                     safeUnlink(tempMp3Path);
                 }
                 safeUnlink(tempWavPath);
-                safeUnlink(tempOutTxt);
-                safeUnlink(`${tempWavPath}.txt`);
+                for (const f of tempOutFiles) safeUnlink(f);
                 try {
                     for (const f of fs.readdirSync(tmpDir)) {
                         if (f.startsWith(`${asciiKey}.`)) {

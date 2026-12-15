@@ -12,6 +12,7 @@ const platforms = require('../platforms');
 const downloader = require('../core/downloader');
 const { findCookieFile, getCookiesDir, findCookieFileForJson, loadCookiesArray, buildCookieHeaderForUrl } = require('../core/cookieManager');
 const { parseCompositeCredentials } = require('../core/credentials');
+const { parseCourseJsonManifest, scanCourseManifests } = require('../core/manifestScanner');
 const { runCli } = require('../cli/cli');
 
 function toLongPath(p) {
@@ -22,59 +23,6 @@ function toLongPath(p) {
     }
   } catch (e) { }
   return p;
-}
-
-function parseCourseJsonManifest(rawPath) {
-  if (!rawPath) return null;
-  const filePath = toLongPath(rawPath);
-  try {
-    const raw = fs.readFileSync(filePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    const courseTitles = Object.keys(parsed);
-    const ext = path.extname(filePath);
-    const courseName = courseTitles.length > 0 ? courseTitles[0] : path.basename(filePath, ext);
-    let lessonCount = 0;
-    let downloadableCount = 0;
-    if (parsed && typeof parsed === 'object') {
-      for (const cName in parsed) {
-        const modules = parsed[cName];
-        if (modules && typeof modules === 'object') {
-          for (const mName in modules) {
-            const lessons = modules[mName];
-            if (Array.isArray(lessons)) {
-              lessonCount += lessons.length;
-              for (const l of lessons) {
-                if (Array.isArray(l?.downloads) && l.downloads.length > 0) {
-                  downloadableCount += l.downloads.length;
-                } else if (Array.isArray(l?.attachments) && l.attachments.length > 0) {
-                  downloadableCount += l.attachments.length;
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-    const cookieDetect = findCookieFileForJson(parsed, process.cwd());
-    return {
-      filePath,
-      courseName,
-      lessonCount,
-      downloadableCount,
-      detectedCookiesPath: cookieDetect.cookiesPath || null,
-      sampleUrl: cookieDetect.sampleUrl || null
-    };
-  } catch (e) {
-    const ext = path.extname(filePath);
-    return {
-      filePath,
-      courseName: path.basename(filePath, ext),
-      lessonCount: 0,
-      downloadableCount: 0,
-      detectedCookiesPath: null,
-      sampleUrl: null
-    };
-  }
 }
 
 let mainWindow;
@@ -300,12 +248,24 @@ ipcMain.handle('select-course-json', async () => {
     properties: ['openFile']
   });
   if (result.canceled || !result.filePaths.length) return null;
-  return parseCourseJsonManifest(result.filePaths[0]);
+  return scanCourseManifests(result.filePaths[0], process.cwd());
 });
 
-// IPC Handler: Parse course JSON from dropped path or direct input
+// IPC Handler: Select folder containing course JSON manifests (recursive)
+ipcMain.handle('select-course-folder', async () => {
+  const defaultOutputPath = toLongPath(path.resolve(process.cwd(), 'output'));
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: 'Select Folder with Course JSON Manifests',
+    defaultPath: defaultOutputPath,
+    properties: ['openDirectory']
+  });
+  if (result.canceled || !result.filePaths.length) return null;
+  return scanCourseManifests(result.filePaths[0], process.cwd());
+});
+
+// IPC Handler: Parse course JSON or folder from dropped path or direct input
 ipcMain.handle('parse-course-json', async (event, inputPath) => {
-  return parseCourseJsonManifest(inputPath);
+  return scanCourseManifests(inputPath, process.cwd());
 });
 
 // IPC Handler: Check yt-dlp, ffmpeg, and optional local Whisper dependencies
@@ -530,7 +490,194 @@ ipcMain.on('start-archive', async (event, data) => {
   }
 });
 
-// IPC Handler: Start Download directly from local course.json manifest
+async function processSingleFromJsonManifest(jsonPath, targetDir, options) {
+  const {
+    cookiesPath,
+    audioOnly,
+    wantDownloads,
+    wantTranscripts,
+    wantMedia,
+    localWhisper,
+    whisperLang,
+    sendLog,
+    sendProgress,
+    sendStatus
+  } = options;
+
+  sendLog(`Loading local course manifest: ${jsonPath}`, 'info');
+
+  if (!fs.existsSync(targetDir)) {
+    fs.mkdirSync(targetDir, { recursive: true });
+  }
+  sendLog(`Target directory: ${targetDir}`, 'info');
+
+  const { saveLessonHtml, downloadMaterial } = require('../core/downloader');
+  let parsed = null;
+  try {
+    const raw = fs.readFileSync(jsonPath, 'utf8');
+    parsed = JSON.parse(raw);
+  } catch (e) {
+    throw new Error(`Invalid course JSON manifest: ${e.message}`);
+  }
+
+  let downloadableCount = 0;
+  let materialsDownloaded = 0;
+  let materialsFailed = 0;
+  let htmlExtractedCount = 0;
+
+  if (wantDownloads && parsed && typeof parsed === 'object') {
+    let resolvedCookiesPath = cookiesPath && cookiesPath.trim() ? toLongPath(cookiesPath.trim()) : null;
+    if (!resolvedCookiesPath) {
+      resolvedCookiesPath = findCookieFileForJson(parsed, process.cwd()).cookiesPath;
+    }
+    const cookiesArr = resolvedCookiesPath ? loadCookiesArray(resolvedCookiesPath) : [];
+    if (resolvedCookiesPath && cookiesArr.length > 0) {
+      sendLog(`Using session cookies (${cookiesArr.length} entries): ${resolvedCookiesPath}`, 'info');
+    }
+
+    for (const cName in parsed) {
+      const modules = parsed[cName];
+      if (!modules || typeof modules !== 'object') continue;
+      for (const mName in modules) {
+        const lessons = modules[mName];
+        if (!Array.isArray(lessons)) continue;
+        for (const l of lessons) {
+          if (isFromJsonCancelled) break;
+          if (!l || typeof l !== 'object') continue;
+
+          // Extract HTML lesson content if present
+          if (l.html && typeof l.html === 'string' && l.html.trim()) {
+            try {
+              saveLessonHtml(l.html, l.title, targetDir);
+              htmlExtractedCount++;
+            } catch (e) {
+              console.warn(`Could not save HTML for ${l.title}:`, e.message);
+            }
+          }
+
+          // Download attached files / materials via HTTP + optional cookies
+          const attachmentList = Array.isArray(l.downloads) && l.downloads.length > 0
+            ? l.downloads
+            : (Array.isArray(l.attachments) ? l.attachments : []);
+          if (attachmentList.length > 0) {
+            downloadableCount += attachmentList.length;
+            for (const item of attachmentList) {
+              if (isFromJsonCancelled) break;
+              const fileUrl = typeof item === 'object' ? (item.href || item.url) : item;
+              const fileName = typeof item === 'object' ? (item.text || item.name) : '';
+              if (!fileUrl) continue;
+              try {
+                const displayName = fileName || path.basename(fileUrl);
+                const cookieHeader = cookiesArr.length ? buildCookieHeaderForUrl(cookiesArr, fileUrl) : '';
+                sendLog(`Downloading material: ${displayName}...`, 'info');
+                await downloadMaterial(fileUrl, fileName, targetDir, {
+                  cookies: cookieHeader,
+                  referer: l.url || l.referer || '',
+                  signal: fromJsonAbortController ? fromJsonAbortController.signal : undefined
+                });
+                materialsDownloaded++;
+                sendLog(`Downloaded material: ${displayName}`, 'success');
+              } catch (e) {
+                if (isFromJsonCancelled) break;
+                materialsFailed++;
+                sendLog(`Notice: Could not download material "${fileName || fileUrl}": ${e.message}`, 'warning');
+              }
+            }
+          }
+        }
+        if (isFromJsonCancelled) break;
+      }
+      if (isFromJsonCancelled) break;
+    }
+  }
+
+  if (isFromJsonCancelled) {
+    return { cancelled: true };
+  }
+
+  if (htmlExtractedCount > 0) {
+    sendLog(`Extracted ${htmlExtractedCount} HTML lesson file(s) into course directory.`, 'success');
+  }
+  if (downloadableCount > 0) {
+    sendLog(`Materials summary: ${materialsDownloaded} downloaded${materialsFailed > 0 ? `, ${materialsFailed} skipped/auth required` : ''}.`, materialsFailed > 0 && materialsDownloaded === 0 ? 'warning' : 'success');
+  }
+
+  let batPath = null;
+  let transcriptFilesSaved = 0;
+  let lessonsChecked = 0;
+
+  if (wantTranscripts || wantMedia) {
+    const subsOnly = wantTranscripts && !wantMedia;
+    let result;
+    if (subsOnly) {
+      const { processJsonFile: processTranscriptsFile } = require('../core/jsonToTranscripts');
+      result = await processTranscriptsFile(jsonPath, null, {
+        outputDir: targetDir,
+        whisperLang: localWhisper ? (whisperLang || 'pl') : null
+      });
+      lessonsChecked = result?.lessonsChecked || 0;
+    } else {
+      const { processJsonFile } = require('../core/jsonToBat');
+      result = await processJsonFile(jsonPath, null, {
+        audioOnly: !!audioOnly,
+        subtitles: !!wantTranscripts,
+        outputDir: targetDir,
+        whisperLang: localWhisper ? (whisperLang || 'pl') : null
+      });
+    }
+    transcriptFilesSaved = result?.transcriptFilesSaved || 0;
+    if (transcriptFilesSaved > 0) {
+      sendLog(`Saved ${transcriptFilesSaved} native transcript file(s) (.txt).`, 'success');
+    }
+    batPath = result?.batPath || (typeof result === 'string' ? result : null);
+  }
+
+  if (!batPath || !fs.existsSync(batPath)) {
+    if (wantTranscripts && !wantMedia) {
+      sendLog(
+        transcriptFilesSaved > 0
+          ? `Transcript export complete (${transcriptFilesSaved} .txt file(s) saved; no .bat needed).`
+          : `No subtitles or transcripts available for this course (${lessonsChecked} video lesson(s) checked; no .bat generated).`,
+        'info'
+      );
+    } else {
+      sendLog(
+        (wantTranscripts || wantMedia)
+          ? 'No additional yt-dlp/curl batch tasks required for this course manifest.'
+          : 'Downloads complete (media/transcripts disabled).',
+        'info'
+      );
+    }
+  } else {
+    sendLog(`Download batch script generated: ${batPath}`, 'success');
+    sendStatus('downloading', wantMedia ? 'Downloading media assets...' : 'Downloading transcripts...');
+
+    const success = await downloader.runBatchDownload(batPath, {
+      onLog: (line, type) => sendLog(line, type),
+      onProgress: (percent) => sendProgress(percent),
+      onStatus: (state, text) => sendStatus(state, text)
+    });
+
+    if (success === false || isFromJsonCancelled) {
+      return { cancelled: true };
+    }
+  }
+
+  if (wantTranscripts && localWhisper && !isFromJsonCancelled) {
+    const { runLocalTranscription } = require('../core/localTranscriber');
+    await runLocalTranscription(jsonPath, targetDir, {
+      lang: whisperLang || 'pl',
+      signal: fromJsonAbortController ? fromJsonAbortController.signal : undefined,
+      onLog: (line, type) => sendLog(line, type),
+      onProgress: (percent) => sendProgress(percent),
+      onStatus: (state, text) => sendStatus(state, text)
+    });
+  }
+
+  return { cancelled: isFromJsonCancelled, batPath };
+}
+
+// IPC Handler: Start Download directly from local course.json manifest or folder of manifests
 ipcMain.on('start-from-json', async (event, data) => {
   let {
     jsonPath,
@@ -573,201 +720,105 @@ ipcMain.on('start-from-json', async (event, data) => {
 
   try {
     sendStatus('downloading', 'Preparing download tasks...');
-    sendLog(`Loading local course manifest: ${jsonPath}`, 'info');
-
-    // Determine target directory: use user-selected downloadPath, or default to folder containing the JSON
-    const targetDir = (downloadPath && downloadPath.trim())
-      ? toLongPath(path.resolve(downloadPath.trim()))
-      : path.dirname(jsonPath);
-
-    if (!fs.existsSync(targetDir)) {
-      fs.mkdirSync(targetDir, { recursive: true });
-    }
-    sendLog(`Target directory: ${targetDir}`, 'info');
-
-    const { saveLessonHtml, downloadMaterial } = require('../core/downloader');
-    let parsed = null;
-    try {
-      const raw = fs.readFileSync(jsonPath, 'utf8');
-      parsed = JSON.parse(raw);
-    } catch (e) {
-      throw new Error(`Invalid course JSON manifest: ${e.message}`);
+    const scan = scanCourseManifests(jsonPath, process.cwd());
+    if (!scan || !Array.isArray(scan.manifests) || scan.manifests.length === 0) {
+      throw new Error('No valid course manifest JSON files found in the selected path.');
     }
 
-    let downloadableCount = 0;
-    let materialsDownloaded = 0;
-    let materialsFailed = 0;
-    let htmlExtractedCount = 0;
+    const manifests = scan.manifests;
+    const totalCourses = manifests.length;
+    const customOutRoot = (downloadPath && downloadPath.trim()) ? toLongPath(path.resolve(downloadPath.trim())) : null;
 
-    if (wantDownloads && parsed && typeof parsed === 'object') {
-      let resolvedCookiesPath = cookiesPath && cookiesPath.trim() ? toLongPath(cookiesPath.trim()) : null;
-      if (!resolvedCookiesPath) {
-        resolvedCookiesPath = findCookieFileForJson(parsed, process.cwd()).cookiesPath;
+    if (scan.isDirectory) {
+      sendLog(`Batch folder loaded: ${scan.rootPath} (${totalCourses} course manifest(s), ${scan.lessonCount} total lessons).`, 'info');
+    }
+
+    const batPaths = [];
+    let succeeded = 0;
+    let failed = 0;
+
+    for (let idx = 0; idx < totalCourses; idx++) {
+      if (isFromJsonCancelled) break;
+      const manifest = manifests[idx];
+      const coursePrefix = totalCourses > 1 ? `[Course ${idx + 1}/${totalCourses}] ` : '';
+
+      if (totalCourses > 1) {
+        sendLog(`${coursePrefix}Starting: ${manifest.courseName}`, 'info');
       }
-      const cookiesArr = resolvedCookiesPath ? loadCookiesArray(resolvedCookiesPath) : [];
-      if (resolvedCookiesPath && cookiesArr.length > 0) {
-        sendLog(`Using session cookies (${cookiesArr.length} entries): ${resolvedCookiesPath}`, 'info');
+
+      let targetDir;
+      if (customOutRoot) {
+        if (scan.isDirectory) {
+          const relDir = path.relative(scan.rootPath, path.dirname(manifest.filePath));
+          targetDir = relDir && !relDir.startsWith('..')
+            ? path.join(customOutRoot, relDir)
+            : path.join(customOutRoot, path.basename(path.dirname(manifest.filePath)));
+        } else {
+          targetDir = customOutRoot;
+        }
+      } else {
+        targetDir = path.dirname(manifest.filePath);
       }
 
-      for (const cName in parsed) {
-        const modules = parsed[cName];
-        if (!modules || typeof modules !== 'object') continue;
-        for (const mName in modules) {
-          const lessons = modules[mName];
-          if (!Array.isArray(lessons)) continue;
-          for (const l of lessons) {
-            if (isFromJsonCancelled) break;
-            if (!l || typeof l !== 'object') continue;
+      const scaledProgress = totalCourses > 1
+        ? (pct) => sendProgress(Math.min(99, Math.round(((idx + (Math.max(0, Math.min(100, pct)) / 100)) / totalCourses) * 100)))
+        : sendProgress;
 
-            // Extract HTML lesson content if present
-            if (l.html && typeof l.html === 'string' && l.html.trim()) {
-              try {
-                saveLessonHtml(l.html, l.title, targetDir);
-                htmlExtractedCount++;
-              } catch (e) {
-                console.warn(`Could not save HTML for ${l.title}:`, e.message);
-              }
-            }
+      try {
+        const res = await processSingleFromJsonManifest(manifest.filePath, targetDir, {
+          cookiesPath,
+          audioOnly,
+          wantDownloads,
+          wantTranscripts,
+          wantMedia,
+          localWhisper,
+          whisperLang,
+          sendLog: (msg, type) => sendLog(totalCourses > 1 ? `${coursePrefix}${msg}` : msg, type),
+          sendProgress: scaledProgress,
+          sendStatus
+        });
 
-            // Download attached files / materials via HTTP + optional cookies
-            const attachmentList = Array.isArray(l.downloads) && l.downloads.length > 0
-              ? l.downloads
-              : (Array.isArray(l.attachments) ? l.attachments : []);
-            if (attachmentList.length > 0) {
-              downloadableCount += attachmentList.length;
-              for (const item of attachmentList) {
-                if (isFromJsonCancelled) break;
-                const fileUrl = typeof item === 'object' ? (item.href || item.url) : item;
-                const fileName = typeof item === 'object' ? (item.text || item.name) : '';
-                if (!fileUrl) continue;
-                try {
-                  const displayName = fileName || path.basename(fileUrl);
-                  const cookieHeader = cookiesArr.length ? buildCookieHeaderForUrl(cookiesArr, fileUrl) : '';
-                  sendLog(`Downloading material: ${displayName}...`, 'info');
-                  await downloadMaterial(fileUrl, fileName, targetDir, {
-                    cookies: cookieHeader,
-                    referer: l.url || l.referer || '',
-                    signal: fromJsonAbortController ? fromJsonAbortController.signal : undefined
-                  });
-                  materialsDownloaded++;
-                  sendLog(`Downloaded material: ${displayName}`, 'success');
-                } catch (e) {
-                  if (isFromJsonCancelled) break;
-                  materialsFailed++;
-                  sendLog(`Notice: Could not download material "${fileName || fileUrl}": ${e.message}`, 'warning');
-                }
-              }
-            }
+        if (res?.cancelled || isFromJsonCancelled) {
+          sendLog('Download was stopped by user.', 'warning');
+          sendStatus('cancelled', 'Stopped');
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('archive-complete', { success: false, cancelled: true });
           }
-          if (isFromJsonCancelled) break;
+          return;
         }
+
+        if (res?.batPath) batPaths.push(res.batPath);
+        succeeded++;
+        if (totalCourses > 1) {
+          sendProgress(Math.min(99, Math.round(((idx + 1) / totalCourses) * 100)));
+        }
+      } catch (courseErr) {
         if (isFromJsonCancelled) break;
-      }
-    }
-
-    if (isFromJsonCancelled) {
-      sendLog('Download was stopped by user.', 'warning');
-      sendStatus('cancelled', 'Stopped');
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('archive-complete', { success: false, cancelled: true });
-      }
-      return;
-    }
-
-    if (htmlExtractedCount > 0) {
-      sendLog(`Extracted ${htmlExtractedCount} HTML lesson file(s) into course directory.`, 'success');
-    }
-    if (downloadableCount > 0) {
-      sendLog(`Materials summary: ${materialsDownloaded} downloaded${materialsFailed > 0 ? `, ${materialsFailed} skipped/auth required` : ''}.`, materialsFailed > 0 && materialsDownloaded === 0 ? 'warning' : 'success');
-    }
-
-    let batPath = null;
-    let transcriptFilesSaved = 0;
-    let lessonsChecked = 0;
-
-    if (wantTranscripts || wantMedia) {
-      const subsOnly = wantTranscripts && !wantMedia;
-      let result;
-      if (subsOnly) {
-        const { processJsonFile: processTranscriptsFile } = require('../core/jsonToTranscripts');
-        result = await processTranscriptsFile(jsonPath, null, {
-          outputDir: targetDir,
-          whisperLang: localWhisper ? (whisperLang || 'pl') : null
-        });
-        lessonsChecked = result?.lessonsChecked || 0;
-      } else {
-        const { processJsonFile } = require('../core/jsonToBat');
-        result = await processJsonFile(jsonPath, null, {
-          audioOnly: !!audioOnly,
-          subtitles: !!wantTranscripts,
-          outputDir: targetDir,
-          whisperLang: localWhisper ? (whisperLang || 'pl') : null
-        });
-      }
-      transcriptFilesSaved = result?.transcriptFilesSaved || 0;
-      if (transcriptFilesSaved > 0) {
-        sendLog(`Saved ${transcriptFilesSaved} native transcript file(s) (.txt).`, 'success');
-      }
-      batPath = result?.batPath || (typeof result === 'string' ? result : null);
-    }
-
-    if (!batPath || !fs.existsSync(batPath)) {
-      if (wantTranscripts && !wantMedia) {
-        sendLog(
-          transcriptFilesSaved > 0
-            ? `Transcript export complete (${transcriptFilesSaved} .txt file(s) saved; no .bat needed).`
-            : `No subtitles or transcripts available for this course (${lessonsChecked} video lesson(s) checked; no .bat generated).`,
-          'info'
-        );
-      } else {
-        sendLog(
-          (wantTranscripts || wantMedia)
-            ? 'No additional yt-dlp/curl batch tasks required for this course manifest.'
-            : 'Downloads complete (media/transcripts disabled).',
-          'info'
-        );
-      }
-    } else {
-      sendLog(`Download batch script generated: ${batPath}`, 'success');
-      sendStatus('downloading', wantMedia ? 'Downloading media assets...' : 'Downloading transcripts...');
-
-      const success = await downloader.runBatchDownload(batPath, {
-        onLog: (line, type) => sendLog(line, type),
-        onProgress: (percent) => sendProgress(percent),
-        onStatus: (state, text) => sendStatus(state, text)
-      });
-
-      if (success === false || isFromJsonCancelled) {
-        sendLog('Download was stopped by user.', 'warning');
-        sendStatus('cancelled', 'Stopped');
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('archive-complete', { success: false, cancelled: true });
+        failed++;
+        if (totalCourses === 1) {
+          throw courseErr;
         }
-        return;
+        sendLog(`${coursePrefix}Error for "${manifest.courseName}": ${courseErr.message}`, 'error');
       }
-    }
-
-    if (wantTranscripts && localWhisper && !isFromJsonCancelled) {
-      const { runLocalTranscription } = require('../core/localTranscriber');
-      await runLocalTranscription(jsonPath, targetDir, {
-        lang: whisperLang || 'pl',
-        signal: fromJsonAbortController ? fromJsonAbortController.signal : undefined,
-        onLog: (line, type) => sendLog(line, type),
-        onProgress: (percent) => sendProgress(percent),
-        onStatus: (state, text) => sendStatus(state, text)
-      });
     }
 
     if (!isFromJsonCancelled) {
-      sendLog('All selected items from the course manifest are complete.', 'success');
+      if (totalCourses > 1) {
+        sendLog(
+          `Batch complete: ${succeeded}/${totalCourses} course(s) processed${failed > 0 ? `, ${failed} failed` : ''}.`,
+          failed > 0 && succeeded === 0 ? 'error' : (failed > 0 ? 'warning' : 'success')
+        );
+      } else {
+        sendLog('All selected items from the course manifest are complete.', 'success');
+      }
       sendProgress(100);
       sendStatus('completed', 'Done');
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('archive-complete', {
           success: true,
           isFromJson: true,
-          outputDir: targetDir,
-          ...(batPath ? { batPaths: [batPath] } : {})
+          outputDir: customOutRoot || scan.rootPath,
+          ...(batPaths.length > 0 ? { batPaths } : {})
         });
       }
     } else {

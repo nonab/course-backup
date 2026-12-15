@@ -101,17 +101,19 @@ The desktop interface lets you:
 
 ### Local Whisper Transcription (Optional)
 
-When **Transcripts** is checked, you can enable **Generate missing transcripts locally (.txt)** (and pick a language, default `PL`) to automatically transcribe lessons that lack platform subtitles/captions. If the video isn't downloaded locally, Course Backup fetches only the lightest audio stream (`yt-dlp`), runs `whisper-cli.exe` via `ffmpeg`, saves a clean `.txt` file, and deletes temporary audio right away.
+When **Transcripts** is checked, you can enable **Generate missing transcripts locally (.txt + .srt)** (and pick a language, default `PL`) to automatically transcribe lessons that lack platform subtitles/captions. If the video isn't downloaded locally, Course Backup fetches only the lightest audio stream (`yt-dlp`), converts it via `ffmpeg`, runs `whisper-cli` in a single pass to save both a clean **`.txt`** transcript and timestamped **`.srt`** subtitles, and deletes temporary audio right away.
 
-1. **Download `whisper-cli.exe` + DLLs:**
+1. **Download `whisper-cli` + shared libraries:**
    - **Recommended — Universal Windows x64 (AMD Radeon / Intel / NVIDIA via Vulkan + automatic CPU fallback):**  
      Download `whisper-vulkan-bin-x64.zip` from **[nonab/whisper-vulkan-windows Releases](https://github.com/nonab/whisper-vulkan-windows/releases/latest)** *(also runs on NVIDIA GPUs without installing the CUDA Toolkit; Course Backup automatically handles AMD `KHR_coopmat` fallback and CPU fallback if needed)*.
-   - **NVIDIA GeForce (dedicated CUDA build):**  
-     Download `whisper-cublas-*-bin-x64.zip` (or standard CPU-only `whisper-bin-x64.zip`) from the official **[ggml-org/whisper.cpp Releases](https://github.com/ggml-org/whisper.cpp/releases/latest)**. *(Requires compatible NVIDIA drivers / CUDA runtime; if you only want plug-and-play GPU acceleration without extra runtime setup, use the Vulkan build above).*
+   - **NVIDIA GeForce (dedicated CUDA build) / Linux:**  
+     Download `whisper-cublas-*-bin-x64.zip` (or standard CPU-only `whisper-bin-x64.zip`) from the official **[ggml-org/whisper.cpp Releases](https://github.com/ggml-org/whisper.cpp/releases/latest)**, or build `whisper-cli` from `whisper.cpp` on Linux/macOS *(requires compatible GPU drivers/runtime if using GPU acceleration)*.
 2. **Download a GGML Whisper model (`.bin`):**  
-   Download a model file such as `ggml-small-q5_1.bin` (~190 MB, recommended balance for Polish & European languages) or `ggml-base.bin` / `ggml-small.bin` from **[ggerganov/whisper.cpp on Hugging Face](https://huggingface.co/ggerganov/whisper.cpp/tree/main)**.
+   Download a model from **[ggerganov/whisper.cpp on Hugging Face](https://huggingface.co/ggerganov/whisper.cpp/tree/main)**:
+   - **Fast / lightweight:** `ggml-small.bin` or `ggml-small-q5_1.bin` (~190 MB)
+   - **Best accuracy for Polish & European languages:** `ggml-medium.bin` (~1.5 GB) or `ggml-large-v2.bin` (~2.9 GB)
 3. **Where to put the files:**  
-   Extract `whisper-cli.exe` (and all accompanying `.dll` files) plus your `ggml-*.bin` model into **`bin/whisper/`** next to the app (or into **`C:\soft\whisper\`** on Windows).
+   Place `whisper-cli` / `whisper-cli.exe` (with its `.dll`/`.so` files) and your `ggml-*.bin` model (or symlinks to them) into **`bin/whisper/`** next to the app (or **`C:\soft\whisper\`** on Windows / **`~/.local/share/whisper/`** on Linux). Models in `bin/whisper/` take precedence over external fallback directories.
 
 ---
 

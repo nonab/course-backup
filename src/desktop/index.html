@@ -102,6 +102,11 @@
         <i data-lucide="file-json" class="w-3.5 h-3.5 text-indigo-400"></i>
         <span>Load JSON</span>
       </button>
+      <button id="btnLoadFolderHeader" type="button" title="Load a folder of course JSON manifests (recursive)"
+        class="flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-indigo-500/30 bg-indigo-950/30 hover:bg-indigo-600/30 hover:border-indigo-400/50 text-xs font-medium text-indigo-300 hover:text-white transition-colors cursor-pointer shrink-0">
+        <i data-lucide="folder-open" class="w-3.5 h-3.5 text-indigo-400"></i>
+        <span>Load Folder</span>
+      </button>
     </div>
     <div class="flex items-center gap-2.5 shrink-0">
       <a href="https://ko-fi.com/nonab" target="_blank" title="Support project on Ko-fi"
@@ -203,7 +208,7 @@
                 class="text-xs text-slate-400 group-hover:text-slate-300 transition-colors flex items-center gap-1.5 min-w-0">
                 <i data-lucide="mic"
                   class="w-3.5 h-3.5 text-slate-500 group-hover:text-indigo-400 transition-colors shrink-0"></i>
-                <span class="truncate">Generate missing transcripts locally (.txt)</span>
+                <span class="truncate">Generate missing transcripts locally (.txt + .srt)</span>
               </span>
             </label>
             <select id="whisperLangSelect" title="Whisper transcription language"
@@ -283,7 +288,7 @@
         <div id="fromJsonSection" class="hidden flex flex-col gap-2">
           <div class="flex flex-col gap-1">
             <div class="flex items-center justify-between">
-              <label class="text-xs font-medium text-slate-300">Course JSON Manifest <span
+              <label class="text-xs font-medium text-slate-300">Course JSON / Folder <span
                   class="text-indigo-400">*</span></label>
               <button id="btnCloseJson" type="button"
                 class="text-[11px] text-slate-400 hover:text-white flex items-center gap-1 transition-colors cursor-pointer">
@@ -296,13 +301,18 @@
                 <span class="absolute inset-y-0 left-0 pl-2.5 flex items-center pointer-events-none text-slate-500">
                   <i data-lucide="file-json" class="w-3.5 h-3.5"></i>
                 </span>
-                <input type="text" id="jsonManifestPath" readonly placeholder="Select course manifest JSON file..."
+                <input type="text" id="jsonManifestPath" readonly placeholder="Select course JSON file or folder..."
                   class="w-full bg-[#080c14] border border-slate-800 rounded-md py-1.5 pl-8 pr-3 text-xs focus:outline-none text-slate-300 select-none">
               </div>
-              <button id="btnBrowseJson" type="button"
-                class="px-3 bg-indigo-600/20 hover:bg-indigo-600/40 text-indigo-300 rounded-md text-xs font-medium transition-colors border border-indigo-500/30 flex items-center justify-center gap-1.5 shrink-0">
+              <button id="btnBrowseJson" type="button" title="Select a single course JSON file"
+                class="px-2.5 bg-indigo-600/20 hover:bg-indigo-600/40 text-indigo-300 rounded-md text-xs font-medium transition-colors border border-indigo-500/30 flex items-center justify-center gap-1 shrink-0 cursor-pointer">
+                <i data-lucide="file-json" class="w-3.5 h-3.5"></i>
+                File
+              </button>
+              <button id="btnBrowseJsonFolder" type="button" title="Select a folder with course JSON manifests"
+                class="px-2.5 bg-indigo-600/20 hover:bg-indigo-600/40 text-indigo-300 rounded-md text-xs font-medium transition-colors border border-indigo-500/30 flex items-center justify-center gap-1 shrink-0 cursor-pointer">
                 <i data-lucide="folder-open" class="w-3.5 h-3.5"></i>
-                Browse
+                Folder
               </button>
             </div>
           </div>
@@ -588,6 +598,7 @@
 
     // Source switching, layers, and From-JSON DOM elements
     const btnLoadJsonHeader = document.getElementById('btnLoadJsonHeader');
+    const btnLoadFolderHeader = document.getElementById('btnLoadFolderHeader');
     const btnCloseJson = document.getElementById('btnCloseJson');
     const sourceModePill = document.getElementById('sourceModePill');
     const leftSettingsPanel = document.getElementById('leftSettingsPanel');
@@ -598,6 +609,7 @@
     const btnStartIcon = document.getElementById('btnStartIcon');
     const jsonManifestPath = document.getElementById('jsonManifestPath');
     const btnBrowseJson = document.getElementById('btnBrowseJson');
+    const btnBrowseJsonFolder = document.getElementById('btnBrowseJsonFolder');
     const jsonCourseBadge = document.getElementById('jsonCourseBadge');
     const jsonCourseTitle = document.getElementById('jsonCourseTitle');
     const jsonCourseLessons = document.getElementById('jsonCourseLessons');
@@ -615,6 +627,7 @@
     const whisperLangSelect = document.getElementById('whisperLangSelect');
 
     let currentSourceMode = 'url'; // 'url' | 'from-json'
+    let currentJsonIsDirectory = false;
     let jsonSampleUrl = null;
     let urlStructureChecked = true;
 
@@ -671,9 +684,16 @@
           optStructureCheck.disabled = true;
         }
         if (optStructureCard) optStructureCard.classList.add('opacity-70', 'cursor-default');
-        if (optStructureDesc) optStructureDesc.textContent = 'Loaded JSON';
+        if (optStructureDesc) optStructureDesc.textContent = currentJsonIsDirectory ? 'Loaded Folder' : 'Loaded JSON';
         if (btnLoadJsonHeader) {
-          btnLoadJsonHeader.classList.add('bg-indigo-600/30', 'border-indigo-400/60', 'text-white');
+          btnLoadJsonHeader.classList.toggle('bg-indigo-600/30', !currentJsonIsDirectory);
+          btnLoadJsonHeader.classList.toggle('border-indigo-400/60', !currentJsonIsDirectory);
+          btnLoadJsonHeader.classList.toggle('text-white', !currentJsonIsDirectory);
+        }
+        if (btnLoadFolderHeader) {
+          btnLoadFolderHeader.classList.toggle('bg-indigo-600/30', currentJsonIsDirectory);
+          btnLoadFolderHeader.classList.toggle('border-indigo-400/60', currentJsonIsDirectory);
+          btnLoadFolderHeader.classList.toggle('text-white', currentJsonIsDirectory);
         }
         if (btnStartText) btnStartText.textContent = 'Start Download';
         setLucideIcon('btnStartIcon', 'download');
@@ -693,6 +713,9 @@
         if (optStructureDesc) optStructureDesc.textContent = 'Course JSON';
         if (btnLoadJsonHeader) {
           btnLoadJsonHeader.classList.remove('bg-indigo-600/30', 'border-indigo-400/60', 'text-white');
+        }
+        if (btnLoadFolderHeader) {
+          btnLoadFolderHeader.classList.remove('bg-indigo-600/30', 'border-indigo-400/60', 'text-white');
         }
         if (btnStartText) btnStartText.textContent = 'Start Backup';
         setLucideIcon('btnStartIcon', 'play');
@@ -753,15 +776,20 @@
     }
 
     function handleJsonFileSelected(res) {
-      if (res && res.filePath) {
-        jsonManifestPath.value = res.filePath;
-        jsonSampleUrl = res.sampleUrl || null;
-        jsonCourseTitle.textContent = res.courseName || 'Course Manifest';
-        const filesSummary = res.downloadableCount > 0 ? ` · ${res.downloadableCount} file(s)` : '';
-        jsonCourseLessons.textContent = `${res.lessonCount || 0} lesson(s)${filesSummary}`;
-        jsonCourseBadge.classList.remove('hidden');
-        applySourceMode('from-json');
+      if (!res || !res.filePath) return;
+      if (res.isDirectory && (!res.courseCount || res.courseCount === 0)) {
+        log(`No valid course manifest JSON files found in folder: ${res.filePath}`, 'warning');
+        return;
       }
+      currentJsonIsDirectory = !!res.isDirectory;
+      jsonManifestPath.value = res.filePath;
+      jsonSampleUrl = res.sampleUrl || null;
+      jsonCourseTitle.textContent = res.courseName || (currentJsonIsDirectory ? 'Course Folder' : 'Course Manifest');
+      const filesSummary = res.downloadableCount > 0 ? ` · ${res.downloadableCount} file(s)` : '';
+      const coursesSummary = currentJsonIsDirectory ? `${res.courseCount} course(s) · ` : '';
+      jsonCourseLessons.textContent = `${coursesSummary}${res.lessonCount || 0} lesson(s)${filesSummary}`;
+      jsonCourseBadge.classList.remove('hidden');
+      applySourceMode('from-json');
     }
 
     async function promptAndLoadJson() {
@@ -769,16 +797,30 @@
       handleJsonFileSelected(res);
     }
 
+    async function promptAndLoadFolder() {
+      const res = await window.api.selectCourseFolder();
+      handleJsonFileSelected(res);
+    }
+
     if (btnLoadJsonHeader) {
       btnLoadJsonHeader.addEventListener('click', promptAndLoadJson);
+    }
+
+    if (btnLoadFolderHeader) {
+      btnLoadFolderHeader.addEventListener('click', promptAndLoadFolder);
     }
 
     if (btnBrowseJson) {
       btnBrowseJson.addEventListener('click', promptAndLoadJson);
     }
 
+    if (btnBrowseJsonFolder) {
+      btnBrowseJsonFolder.addEventListener('click', promptAndLoadFolder);
+    }
+
     if (btnCloseJson) {
       btnCloseJson.addEventListener('click', () => {
+        currentJsonIsDirectory = false;
         jsonManifestPath.value = '';
         jsonSampleUrl = null;
         jsonCourseBadge.classList.add('hidden');
@@ -786,7 +828,7 @@
       });
     }
 
-    // Drag and drop support for course manifest JSON anywhere in the left settings panel
+    // Drag and drop support for course manifest JSON or folder anywhere in the left settings panel
     if (leftSettingsPanel) {
       ['dragenter', 'dragover'].forEach(name => {
         leftSettingsPanel.addEventListener(name, (e) => {
@@ -798,7 +840,7 @@
         e.preventDefault();
         e.stopPropagation();
         const file = e.dataTransfer?.files?.[0];
-        if (file && file.path && file.path.toLowerCase().endsWith('.json')) {
+        if (file && file.path) {
           const res = await window.api.parseCourseJson(file.path);
           handleJsonFileSelected(res);
         }
@@ -1551,7 +1593,7 @@
 
             if (completeBatchInfo) completeBatchInfo.classList.remove('hidden');
             if (completeBatchText) {
-              const whisperBadge = hasWhisperTask ? `Whisper (.txt, ${whisperLang.toUpperCase()})` : '';
+              const whisperBadge = hasWhisperTask ? `Whisper (.txt + .srt, ${whisperLang.toUpperCase()})` : '';
               if (batPaths.length === 1) {
                 const batName = batPaths[0].split(/[\\/]/).pop();
                 completeBatchText.textContent = whisperBadge ? `${batName} + ${whisperBadge}` : batName;

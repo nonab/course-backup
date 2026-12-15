@@ -6,6 +6,7 @@ contextBridge.exposeInMainWorld('api', {
   getPlatforms: () => ipcRenderer.invoke('get-platforms'),
   selectCookiesFile: () => ipcRenderer.invoke('select-cookies-file'),
   selectCourseJson: () => ipcRenderer.invoke('select-course-json'),
+  selectCourseFolder: () => ipcRenderer.invoke('select-course-folder'),
   parseCourseJson: (filePath) => ipcRenderer.invoke('parse-course-json', filePath),
   checkDependencies: () => ipcRenderer.invoke('check-dependencies'),
   findCookiesFile: (data) => ipcRenderer.invoke('find-cookies-file', data),
