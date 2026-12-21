@@ -37,11 +37,15 @@ async function loginWordPress(page, { username, password, url, baseUrl }, option
     const currentOrigin = baseUrl || (url ? new URL(url).origin : new URL(page.url()).origin);
     const targetRedirect = url || currentOrigin;
 
+    const normalizedFallbacks = (options.fallbacks || [])
+        .filter(Boolean)
+        .map(ep => (String(ep).startsWith('/') ? `${currentOrigin}${ep}` : String(ep)));
+
     // Candidate login endpoints in priority order
     const candidateEndpoints = [
         options.primaryUrl || `${currentOrigin}/wp-login.php?redirect_to=${encodeURIComponent(targetRedirect)}`,
         `${currentOrigin}/wp-login.php`,
-        ...(options.fallbacks || []),
+        ...normalizedFallbacks,
         `${currentOrigin}/moje-szkolenia/`,
         `${currentOrigin}/my-courses/`,
         `${currentOrigin}/logowanie/`,
@@ -200,6 +204,11 @@ async function loginWordPress(page, { username, password, url, baseUrl }, option
     }
 
     if (!formFound) {
+        const currentCookies = await page.cookies().catch(() => []);
+        if (currentCookies.some(c => c.name.startsWith('wordpress_logged_in_'))) {
+            console.log('[WordPress Auth] Already authenticated (verified by session cookie).');
+            return true;
+        }
         throw new Error(`Could not find a valid WordPress login form on ${currentOrigin}. Tried: ${endpointsToTry.join(', ')}`);
     }
 

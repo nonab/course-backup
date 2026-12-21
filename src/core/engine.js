@@ -187,21 +187,67 @@ class CourseBackupEngine extends EventEmitter {
         if (!fs.existsSync(cookiesPath)) return;
         try {
             const raw = JSON.parse(fs.readFileSync(cookiesPath, 'utf8'));
-            const cleaned = raw.map(c => {
-                const copy = { ...c };
-                delete copy.id;
-                delete copy.hostOnly;
-                delete copy.session;
-                delete copy.storeId;
-                if (copy.expirationDate) {
-                    copy.expires = copy.expirationDate;
-                    delete copy.expirationDate;
-                }
-                if (copy.sameSite === 'unspecified' || !['Strict', 'Lax', 'None'].includes(copy.sameSite)) {
-                    delete copy.sameSite;
-                }
-                return copy;
-            });
+            const cookieList = Array.isArray(raw)
+                ? raw
+                : (raw && Array.isArray(raw.cookies) ? raw.cookies : []);
+
+            const sameSiteMap = {
+                strict: 'Strict',
+                lax: 'Lax',
+                none: 'None',
+                no_restriction: 'None'
+            };
+
+            const cleaned = cookieList
+                .filter(c => c && typeof c === 'object' && c.name)
+                .map(c => {
+                    const copy = { ...c };
+                    delete copy.id;
+                    delete copy.hostOnly;
+                    delete copy.session;
+                    delete copy.storeId;
+                    delete copy.firstPartyDomain;
+
+                    if (copy.partitionKey == null) {
+                        delete copy.partitionKey;
+                    } else if (typeof copy.partitionKey === 'object') {
+                        const origin = copy.partitionKey.sourceOrigin || copy.partitionKey.topLevelSite;
+                        if (typeof origin === 'string' && origin) {
+                            copy.partitionKey = {
+                                sourceOrigin: origin,
+                                hasCrossSiteAncestor: Boolean(copy.partitionKey.hasCrossSiteAncestor)
+                            };
+                        } else {
+                            delete copy.partitionKey;
+                        }
+                    } else if (typeof copy.partitionKey !== 'string') {
+                        delete copy.partitionKey;
+                    }
+
+                    if (copy.expirationDate) {
+                        copy.expires = copy.expirationDate;
+                        delete copy.expirationDate;
+                    }
+
+                    if (typeof copy.sameSite === 'string') {
+                        const mapped = sameSiteMap[copy.sameSite.trim().toLowerCase()];
+                        if (mapped) {
+                            copy.sameSite = mapped;
+                        } else {
+                            delete copy.sameSite;
+                        }
+                    } else {
+                        delete copy.sameSite;
+                    }
+
+                    return copy;
+                });
+
+            if (cleaned.length === 0) {
+                this.log(`No valid cookies found in ${cookiesPath}.`, 'warning');
+                return;
+            }
+
             await page.setCookie(...cleaned);
             this.log('Cookies loaded successfully.', 'success');
         } catch (e) {
@@ -575,11 +621,16 @@ class CourseBackupEngine extends EventEmitter {
                 const savePath = path.join(platformDir, courseSlug, `${courseSlug}.json`);
                 let structure = null;
 
-                // Check cached structure
+                // Check cached structure (ignore empty or login-redirect placeholders)
                 if (fs.existsSync(savePath)) {
                     try {
                         const cached = JSON.parse(fs.readFileSync(savePath, 'utf8'));
-                        if (cached && Object.keys(cached).length > 0) {
+                        const hasLessons = cached && typeof cached === 'object' && Object.entries(cached).some(([topKey, mods]) => {
+                            if (/zaloguj|wp-login|log in/i.test(topKey)) return false;
+                            if (!mods || typeof mods !== 'object') return false;
+                            return Object.values(mods).some(arr => Array.isArray(arr) && arr.length > 0);
+                        });
+                        if (hasLessons) {
                             this.log(`Found existing structure cache: ${savePath}`, 'info');
                             structure = cached;
                         }
@@ -759,6 +810,7 @@ class CourseBackupEngine extends EventEmitter {
                                                     try {
                                                         await downloadVideoInline(vUrl, lesson.title, courseDir, {
                                                             referer: lesson.referer,
+                                                            lessonUrl: lesson.url,
                                                             onLog: (line) => this.log(line, 'info')
                                                         });
                                                     } catch (e) {

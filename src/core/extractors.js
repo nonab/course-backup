@@ -1,3 +1,5 @@
+const axios = require('axios');
+
 /**
  * Shared media and content extraction utilities for platform adapters.
  */
@@ -38,6 +40,7 @@ async function extractVideoUrls(page) {
                     src.includes('wistia.com') ||
                     src.includes('wistia.net') ||
                     src.includes('mediadelivery.net') ||
+                    src.includes('luckra') ||
                     src.includes('bunnycdn') ||
                     src.includes('cloudflarestream.com') ||
                     src.includes('kaltura.com') ||
@@ -183,6 +186,11 @@ function inspectVideoUrl(url) {
         return { provider: 'hotmart', hasExpiringToken: true };
     }
 
+    // Luckra Player (600s expiring HLS grant token)
+    if (lower.includes('luckra.pl/embed/media/')) {
+        return { provider: 'luckra', hasExpiringToken: true };
+    }
+
     // Skool HLS streams with playbackToken
     if (lower.includes('stream.video.skool.com') || lower.includes('skool.com')) {
         return { provider: 'skool', hasExpiringToken: true };
@@ -213,8 +221,175 @@ function inspectVideoUrl(url) {
     return { provider: 'generic', hasExpiringToken: false };
 }
 
+/**
+ * Resolves a Hotmart player embed URL (https://player.hotmart.com/embed/...)
+ * into a fresh, direct HLS (.m3u8) playback URL from __NEXT_DATA__.
+ *
+ * @param {string} embedUrl
+ * @param {string} [referer='']
+ * @returns {Promise<{ mediaUrl: string, referer: string }>}
+ */
+async function resolveHotmartMediaUrl(embedUrl, referer = '') {
+    if (!embedUrl || typeof embedUrl !== 'string') {
+        throw new Error('Missing Hotmart embed URL.');
+    }
+    const headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Referer': (referer && /^https?:\/\//i.test(referer)) ? referer : 'https://player.hotmart.com/'
+    };
+
+    const res = await axios.get(embedUrl, { headers, timeout: 20000 });
+    const html = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '');
+
+    const nextMatch = html.match(/<script\s+id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i);
+    if (nextMatch) {
+        try {
+            const nextJson = JSON.parse(nextMatch[1]);
+            const appData = nextJson?.props?.pageProps?.applicationData;
+            if (appData?.isDrmEnabled) {
+                throw new Error('Hotmart video has DRM protection enabled and cannot be downloaded.');
+            }
+            const assets = Array.isArray(appData?.mediaAssets) ? appData.mediaAssets : [];
+            const sorted = [...assets].sort((a, b) => (Number(b?.height) || 0) - (Number(a?.height) || 0));
+            const hlsAsset = sorted.find(a => a?.url && /\.m3u8/i.test(a.url));
+            if (hlsAsset?.url) {
+                return { mediaUrl: hlsAsset.url, referer: 'https://player.hotmart.com/' };
+            }
+            const anyAsset = sorted.find(a => a?.url && /^https?:\/\//i.test(a.url));
+            if (anyAsset?.url) {
+                return { mediaUrl: anyAsset.url, referer: 'https://player.hotmart.com/' };
+            }
+        } catch (err) {
+            if (/DRM protection/i.test(err.message)) throw err;
+        }
+    }
+
+    const m3u8Match = html.match(/https?:\/\/[^"'\s<>\\]+\.m3u8[^"'\s<>\\]*/i);
+    if (m3u8Match) {
+        return { mediaUrl: m3u8Match[0].replace(/\\u0026/gi, '&'), referer: 'https://player.hotmart.com/' };
+    }
+
+    throw new Error('Could not find playable .m3u8 stream inside Hotmart embed page (signature may have expired).');
+}
+
+const LUCKRA_EMBED_REGEX = /(https?:\/\/[^/\s"']*luckra\.pl\/embed\/media\/[a-zA-Z0-9]+)/i;
+
+/**
+ * Resolves a Luckra embed or expiring HLS URL into a fresh signed .m3u8 stream from #lp-config.
+ *
+ * @param {string} videoUrl
+ * @param {{ referer?: string, lessonUrl?: string }} [context]
+ * @returns {Promise<{ mediaUrl: string, referer: string }>}
+ */
+async function resolveLuckraMediaUrl(videoUrl, context = {}) {
+    const match = (typeof videoUrl === 'string' && videoUrl.match(LUCKRA_EMBED_REGEX))
+        || (typeof context.referer === 'string' && context.referer.match(LUCKRA_EMBED_REGEX));
+    if (!match) {
+        throw new Error('Missing Luckra embed base URL.');
+    }
+
+    const embedBaseUrl = match[1];
+    const embedOrigin = new URL(embedBaseUrl).origin;
+    const reqReferer = (context.lessonUrl && /^https?:\/\//i.test(context.lessonUrl))
+        ? context.lessonUrl
+        : embedOrigin + '/';
+
+    const res = await axios.get(embedBaseUrl, {
+        headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Referer': reqReferer
+        },
+        timeout: 20000
+    });
+
+    const html = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '');
+    const cfgMatch = html.match(/<script[^>]*id=["']lp-config["'][^>]*>([\s\S]*?)<\/script>/i);
+    if (cfgMatch) {
+        try {
+            const cfg = JSON.parse(cfgMatch[1]);
+            const streamPath = cfg?.hls || cfg?.mp4;
+            if (streamPath) {
+                const absBase = streamPath.startsWith('http') ? streamPath : `${embedOrigin}${streamPath}`;
+                const sep = absBase.includes('?') ? '&' : '?';
+                const mediaUrl = cfg.grant ? `${absBase}${sep}g=${encodeURIComponent(cfg.grant)}` : absBase;
+                return { mediaUrl, referer: embedBaseUrl };
+            }
+        } catch (_) { }
+    }
+
+    const fallbackMatch = html.match(/https?:\/\/[^"'\s<>\\]+\/hls\/index\.m3u8\?g=[^"'\s<>\\]+/i);
+    if (fallbackMatch) {
+        return { mediaUrl: fallbackMatch[0].replace(/\\u0026/gi, '&'), referer: embedBaseUrl };
+    }
+
+    throw new Error('Could not find playable .m3u8 stream inside Luckra embed page.');
+}
+
+const VIDEO_REFRESHERS = [
+    {
+        id: 'hotmart',
+        match: (url) => typeof url === 'string' && /https?:\/\/player\.hotmart\.com\//i.test(url),
+        resolve: (url, ctx) => resolveHotmartMediaUrl(url, ctx.referer || ctx.lessonUrl || '')
+    },
+    {
+        id: 'luckra',
+        match: (url, ctx) => (typeof url === 'string' && LUCKRA_EMBED_REGEX.test(url)) ||
+            (typeof ctx?.referer === 'string' && LUCKRA_EMBED_REGEX.test(ctx.referer)),
+        resolve: (url, ctx) => resolveLuckraMediaUrl(url, ctx)
+    }
+];
+
+/**
+ * Checks whether a URL (or its paired referer) needs fresh on-demand token resolution before yt-dlp.
+ *
+ * @param {string} url
+ * @param {string} [referer='']
+ * @returns {boolean}
+ */
+function needsInlineUrlRefresh(url, referer = '') {
+    return VIDEO_REFRESHERS.some(provider => provider.match(url, { referer }));
+}
+
+/**
+ * Unified pre-download video URL refresher for expiring embeds (Hotmart, Luckra, etc.).
+ * Returns the original URL and referer unchanged for durable providers.
+ *
+ * @param {string} videoUrl
+ * @param {{ referer?: string, lessonUrl?: string }} [options]
+ * @returns {Promise<{ mediaUrl: string, referer: string, refreshed: boolean, provider: string }>}
+ */
+async function refreshVideoUrl(videoUrl, options = {}) {
+    const context = {
+        referer: options?.referer || '',
+        lessonUrl: options?.lessonUrl || ''
+    };
+    const handler = VIDEO_REFRESHERS.find(provider => provider.match(videoUrl, context));
+    if (!handler) {
+        return {
+            mediaUrl: videoUrl,
+            referer: context.referer,
+            refreshed: false,
+            provider: 'direct'
+        };
+    }
+
+    const resolved = await handler.resolve(videoUrl, context);
+    return {
+        mediaUrl: resolved.mediaUrl,
+        referer: resolved.referer !== undefined ? resolved.referer : context.referer,
+        refreshed: true,
+        provider: handler.id
+    };
+}
+
 module.exports = {
     extractVideoUrls,
     extractDownloadLinks,
-    inspectVideoUrl
+    inspectVideoUrl,
+    resolveHotmartMediaUrl,
+    resolveLuckraMediaUrl,
+    needsInlineUrlRefresh,
+    refreshVideoUrl
 };

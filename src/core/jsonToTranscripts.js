@@ -52,21 +52,85 @@ const processJsonFile = async (inputFileName, displayName = null, options = {}) 
     const targetSubExt = (subFormat === 'srt' || subFormat === 'vtt') ? subFormat : 'vtt';
     let transcriptFilesSaved = 0;
     let lessonsChecked = 0;
-    let vimeoProbeState = null; // { audioLang, onlyMismatchedAutogen }
 
-    const ensureVimeoProbe = async (videoUrl, referer) => {
-        if (vimeoProbeState !== null || options.skipProbe) return vimeoProbeState;
-        const probe = await probeVideoSubtitleProfile(videoUrl, referer, whisperLang);
-        vimeoProbeState = probe || { audioLang: (whisperLang && whisperLang !== 'auto') ? whisperLang : null, onlyMismatchedAutogen: false };
-        if (vimeoProbeState.onlyMismatchedAutogen) {
-            console.log(`[jsonToTranscripts] Skipping Vimeo auto-subtitles ([${(vimeoProbeState.subKeys || []).join(', ')}]) because they do not match course/audio language (${whisperLang || vimeoProbeState.audioLang}).`);
+    const allLessons = [];
+    for (const modulesOrLessons of Object.values(jsonData)) {
+        if (!modulesOrLessons || typeof modulesOrLessons !== 'object') continue;
+        for (const lessons of Object.values(modulesOrLessons)) {
+            if (!Array.isArray(lessons)) continue;
+            for (const lesson of lessons) {
+                if (lesson && typeof lesson === 'object') {
+                    allLessons.push(lesson);
+                }
+            }
         }
-        return vimeoProbeState;
+    }
+
+    const vimeoCandidates = [];
+    const youtubeCandidates = [];
+    const seenCandidateUrls = new Set();
+
+    if (!options.skipProbe && subFormat !== 'txt') {
+        for (const lesson of allLessons) {
+            const cleanVideoUrls = cleanAndDeduplicateVideoUrls(lesson['video url(s)']);
+            const lessonReferer = lesson.referer || '';
+            for (const videoUrl of cleanVideoUrls) {
+                if (extractWistiaId(videoUrl, cleanVideoUrls.length === 1 ? lesson.jsonUrl : null)) continue;
+                if (seenCandidateUrls.has(videoUrl)) continue;
+                seenCandidateUrls.add(videoUrl);
+                if (videoUrl.includes('vimeo.com')) {
+                    vimeoCandidates.push({ url: videoUrl, referer: lessonReferer });
+                } else if (videoUrl.includes('youtube.com') || videoUrl.includes('youtu.be')) {
+                    youtubeCandidates.push({ url: videoUrl, referer: lessonReferer });
+                }
+            }
+        }
+    }
+
+    const probeHostSamples = async (hostName, candidates) => {
+        if (options.skipProbe || candidates.length === 0) return null;
+        const picks = candidates.length === 1
+            ? [candidates[0]]
+            : [candidates[0], candidates[Math.floor(candidates.length / 2)]];
+        const results = await Promise.all(
+            picks.map(c => probeVideoSubtitleProfile(c.url, c.referer, whisperLang))
+        );
+        const valid = results.filter(Boolean);
+        if (valid.length === 0) return null;
+
+        const audioLang = valid.find(r => r.audioLang)?.audioLang || null;
+        const allSamplesSucceeded = valid.length === picks.length;
+        const hasUsableSubtitles = valid.some(r => {
+            if (!r.hasAnySubtitles) return false;
+            if (r.onlyMismatchedAutogen && subLangs.toLowerCase() === 'all') return false;
+            return true;
+        });
+
+        const noUsableSubtitles = allSamplesSucceeded && !hasUsableSubtitles;
+        const onlyMismatchedAutogen = allSamplesSucceeded && valid.every(r => r.onlyMismatchedAutogen);
+
+        if (noUsableSubtitles) {
+            const reason = onlyMismatchedAutogen
+                ? `auto-subtitles ([${Array.from(new Set(valid.flatMap(r => r.subKeys || []))).join(', ')}]) do not match course/audio language (${whisperLang || audioLang})`
+                : `no subtitles found on ${valid.length} sampled ${hostName} lesson(s)`;
+            console.log(`[jsonToTranscripts] Skipping ${hostName} subtitle check (${reason}).`);
+        }
+
+        return {
+            audioLang,
+            noUsableSubtitles,
+            onlyMismatchedAutogen
+        };
     };
 
-    const getEffectiveLang = () => {
+    const [vimeoProbeState, youtubeProbeState] = await Promise.all([
+        probeHostSamples('Vimeo', vimeoCandidates),
+        probeHostSamples('YouTube', youtubeCandidates)
+    ]);
+
+    const getEffectiveLang = (hostProbe = vimeoProbeState || youtubeProbeState) => {
         if (whisperLang && whisperLang !== 'auto') return whisperLang;
-        return vimeoProbeState?.audioLang || 'auto';
+        return hostProbe?.audioLang || vimeoProbeState?.audioLang || youtubeProbeState?.audioLang || 'auto';
     };
 
     const processLesson = async (lesson) => {
@@ -130,16 +194,12 @@ const processJsonFile = async (inputFileName, displayName = null, options = {}) 
 
             if (subFormat === 'txt') continue;
 
-            if (skipExisting && hasExistingTranscriptOnDisk(dirFiles, targetDir, fileTitle, getEffectiveLang())) {
-                continue;
-            }
-
             if (videoUrl.includes('vimeo.com')) {
-                const probe = await ensureVimeoProbe(videoUrl, lesson.referer || referer || '');
-                if (probe && probe.onlyMismatchedAutogen && subLangs.toLowerCase() === 'all') {
+                if (vimeoProbeState?.noUsableSubtitles) continue;
+                const targetLang = getEffectiveLang(vimeoProbeState);
+                if (skipExisting && hasExistingTranscriptOnDisk(dirFiles, targetDir, fileTitle, targetLang)) {
                     continue;
                 }
-                const targetLang = getEffectiveLang();
                 const refererFlag = batchReferer.length ? ` --referer "${batchReferer}"` : '';
                 const subFlags = buildSubtitleFlags({
                     subtitles: true,
@@ -152,13 +212,19 @@ const processJsonFile = async (inputFileName, displayName = null, options = {}) 
                 transcriptCommands.push(formatBackupItemEcho(`${fileTitle}.${targetSubExt}`));
                 transcriptCommands.push(`yt-dlp --newline --no-warnings --no-update${refererFlag} "${batchUrl}" -o "${fileTitle}.mp4"${subFlags}`);
             } else if (videoUrl.includes('youtube.com') || videoUrl.includes('youtu.be')) {
-                const targetLang = getEffectiveLang();
+                if (youtubeProbeState?.noUsableSubtitles) continue;
+                const targetLang = getEffectiveLang(youtubeProbeState);
+                if (skipExisting && hasExistingTranscriptOnDisk(dirFiles, targetDir, fileTitle, targetLang)) {
+                    continue;
+                }
                 const subFlags = buildSubtitleFlags({
                     subtitles: true,
                     subtitlesOnly: true,
                     subLangs,
                     subFormat,
-                    targetLang: targetLang !== 'auto' ? targetLang : null
+                    targetLang: targetLang !== 'auto' ? targetLang : null,
+                    restrictToTargetLang: true,
+                    includeAutoSubs: !whisperLang
                 });
                 transcriptCommands.push(formatBackupItemEcho(`${fileTitle}.${targetSubExt}`));
                 transcriptCommands.push(`yt-dlp --newline --no-warnings --no-update "${batchUrl}" -o "${fileTitle}.mp4"${subFlags}`);
@@ -166,14 +232,8 @@ const processJsonFile = async (inputFileName, displayName = null, options = {}) 
         }
     };
 
-    for (const modulesOrLessons of Object.values(jsonData)) {
-        if (!modulesOrLessons || typeof modulesOrLessons !== 'object') continue;
-        for (const lessons of Object.values(modulesOrLessons)) {
-            if (!Array.isArray(lessons)) continue;
-            for (const lesson of lessons) {
-                await processLesson(lesson);
-            }
-        }
+    for (const lesson of allLessons) {
+        await processLesson(lesson);
     }
 
     const written = writeBatchScripts(outputFile, transcriptCommands);

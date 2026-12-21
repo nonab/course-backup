@@ -17,6 +17,10 @@ const IGNORED_JSON_NAMES = new Set([
     'tsconfig.json'
 ]);
 
+const MEDIA_EXTS = new Set([
+    '.mp4', '.mkv', '.webm', '.mov', '.m4a', '.mp3', '.wav', '.opus', '.aac'
+]);
+
 function resolveExistingPath(p) {
     if (!p || typeof p !== 'string') return p;
     try {
@@ -116,8 +120,77 @@ function parseCourseJsonManifest(rawPath, cwd = process.cwd()) {
 }
 
 /**
+ * Scans local video/audio files inside a directory and groups them by top-level subfolder
+ * (or '.' when files sit directly in rootPath) so users can select/deselect courses/folders.
+ */
+function scanLocalMediaGroups(rootPath) {
+    const groupMap = new Map();
+
+    const walkMedia = (dir) => {
+        let entries = [];
+        try {
+            entries = fs.readdirSync(dir, { withFileTypes: true });
+        } catch (_) {
+            return;
+        }
+        entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+
+        for (const entry of entries) {
+            const lower = entry.name.toLowerCase();
+            if (entry.name.startsWith('.')) continue;
+
+            const fullPath = path.join(dir, entry.name);
+            let isDir = entry.isDirectory();
+            let isFile = entry.isFile();
+            if (entry.isSymbolicLink()) {
+                try {
+                    const st = fs.statSync(fullPath);
+                    isDir = st.isDirectory();
+                    isFile = st.isFile();
+                } catch (_) {
+                    continue;
+                }
+            }
+
+            if (isDir) {
+                if (IGNORED_DIRS.has(lower)) continue;
+                walkMedia(fullPath);
+            } else if (isFile && MEDIA_EXTS.has(path.extname(lower))) {
+                try {
+                    if (fs.statSync(fullPath).size <= 0) continue;
+                } catch (_) {
+                    continue;
+                }
+                const relDir = path.relative(rootPath, path.dirname(fullPath));
+                const firstSeg = relDir ? relDir.split(path.sep)[0] : '.';
+                if (!groupMap.has(firstSeg)) {
+                    groupMap.set(firstSeg, {
+                        id: firstSeg,
+                        courseName: firstSeg === '.' ? path.basename(rootPath) : firstSeg,
+                        folderPath: firstSeg === '.' ? rootPath : path.join(rootPath, firstSeg),
+                        mediaFiles: []
+                    });
+                }
+                groupMap.get(firstSeg).mediaFiles.push(fullPath);
+            }
+        }
+    };
+
+    walkMedia(rootPath);
+
+    const mediaGroups = Array.from(groupMap.values())
+        .sort((a, b) => a.courseName.localeCompare(b.courseName, undefined, { numeric: true, sensitivity: 'base' }));
+    for (const group of mediaGroups) {
+        group.mediaFiles.sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+        group.lessonCount = group.mediaFiles.length;
+    }
+    return mediaGroups;
+}
+
+/**
  * Scans either a single manifest .json file or recursively discovers all valid
  * course manifest .json files inside a directory tree (e.g. a platform folder or output/).
+ * Falls back to local media groups (mp4/mp3/mkv/...) when a directory has no course manifests.
  */
 function scanCourseManifests(inputPath, cwd = process.cwd()) {
     if (!inputPath || typeof inputPath !== 'string') return null;
@@ -133,8 +206,10 @@ function scanCourseManifests(inputPath, cwd = process.cwd()) {
 
     if (stats.isFile()) {
         const single = parseCourseJsonManifest(resolved, cwd);
+        single.relativePath = path.basename(resolved);
         return {
             isDirectory: false,
+            mode: 'manifest',
             rootPath: resolved,
             filePath: resolved,
             courseName: single.courseName,
@@ -142,7 +217,8 @@ function scanCourseManifests(inputPath, cwd = process.cwd()) {
             lessonCount: single.lessonCount,
             downloadableCount: single.downloadableCount,
             sampleUrl: single.sampleUrl,
-            manifests: [single]
+            manifests: [single],
+            mediaGroups: []
         };
     }
 
@@ -156,7 +232,7 @@ function scanCourseManifests(inputPath, cwd = process.cwd()) {
         } catch (_) {
             return;
         }
-        entries.sort((a, b) => a.name.localeCompare(b.name));
+        entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
 
         for (const entry of entries) {
             const lower = entry.name.toLowerCase();
@@ -185,6 +261,7 @@ function scanCourseManifests(inputPath, cwd = process.cwd()) {
 
                 const parsedInfo = parseCourseJsonManifest(fullPath, cwd);
                 if (parsedInfo && parsedInfo.isValidManifest) {
+                    parsedInfo.relativePath = path.relative(resolved, fullPath);
                     manifests.push(parsedInfo);
                 }
             }
@@ -193,26 +270,48 @@ function scanCourseManifests(inputPath, cwd = process.cwd()) {
 
     walk(resolved);
 
-    const lessonCount = manifests.reduce((sum, m) => sum + (m.lessonCount || 0), 0);
-    const downloadableCount = manifests.reduce((sum, m) => sum + (m.downloadableCount || 0), 0);
-    const sampleUrl = manifests.find(m => m.sampleUrl)?.sampleUrl || null;
     const folderName = path.basename(resolved);
+    if (manifests.length > 0) {
+        const lessonCount = manifests.reduce((sum, m) => sum + (m.lessonCount || 0), 0);
+        const downloadableCount = manifests.reduce((sum, m) => sum + (m.downloadableCount || 0), 0);
+        const sampleUrl = manifests.find(m => m.sampleUrl)?.sampleUrl || null;
+
+        return {
+            isDirectory: true,
+            mode: 'manifest',
+            rootPath: resolved,
+            filePath: resolved,
+            courseName: folderName,
+            courseCount: manifests.length,
+            lessonCount,
+            downloadableCount,
+            sampleUrl,
+            manifests,
+            mediaGroups: []
+        };
+    }
+
+    const mediaGroups = scanLocalMediaGroups(resolved);
+    const totalMediaFiles = mediaGroups.reduce((sum, g) => sum + g.lessonCount, 0);
 
     return {
         isDirectory: true,
+        mode: 'media',
         rootPath: resolved,
         filePath: resolved,
         courseName: folderName,
-        courseCount: manifests.length,
-        lessonCount,
-        downloadableCount,
-        sampleUrl,
-        manifests
+        courseCount: mediaGroups.length,
+        lessonCount: totalMediaFiles,
+        downloadableCount: 0,
+        sampleUrl: null,
+        manifests: [],
+        mediaGroups
     };
 }
 
 module.exports = {
     isValidCourseManifest,
     parseCourseJsonManifest,
+    scanLocalMediaGroups,
     scanCourseManifests
 };

@@ -6,56 +6,186 @@ async function login(page, { username, password }) {
     console.log('Logging into teachable platform...');
     const baseUrl = new URL(page.url()).origin;
     const loginUrl = baseUrl + '/sign_in';
-    await page.goto(loginUrl, { waitUntil: 'networkidle2' });
+    await page.goto(loginUrl, { waitUntil: 'networkidle2' }).catch(() => { });
+
+    if (!/\/(?:sign_in|login)/i.test(page.url())) {
+        console.log('Already authenticated on Teachable via active session cookies.');
+        return;
+    }
+
     const currentUrl = page.url();
     const realLoginUrl = currentUrl.replace('otp', 'password?force=true');
 
     if (realLoginUrl !== currentUrl) {
-        await page.goto(realLoginUrl, { waitUntil: 'networkidle2' });
+        await page.goto(realLoginUrl, { waitUntil: 'networkidle2' }).catch(() => { });
     }
-    await page.type('input:not([type="hidden"])', username);
-    await page.type('input[type="password"]', password);
+
+    const passInput = await page.$('input[type="password"]');
+    if (!passInput) {
+        console.log('No Teachable password input found; continuing with current session.');
+        return;
+    }
+    const emailInput = await page.$('input[type="email"], input[name*="email" i], input:not([type="hidden"]):not([type="password"])');
+    if (emailInput) {
+        await emailInput.type(username);
+    }
+    await passInput.type(password);
     await page.keyboard.press('Enter');
     await page.waitForNavigation({ waitUntil: 'networkidle2' }).catch(() => { });
 }
 
-async function getCourses(page, baseUrl) {
-    console.log("Retrieving courses list...");
-    const courses = await page.evaluate(() => {
-        // Select the first iframe element
-        const courseItems = document.querySelectorAll(
-            'a[data-sentry-component="MyLibraryProductTile"]'
-        );
-        const purchasedCourses = [];
+async function extractTeachableCoursesFromPage(page) {
+    return await page.evaluate(() => {
+        const results = [];
+        const seenUrls = new Set();
 
-        courseItems.forEach(item => {
-            // Find the course title and URL
-            const titleElement = item.querySelector('p.MyLibraryProductTileName');
-            if (titleElement) {
-                purchasedCourses.push({
-                    name: titleElement.textContent.trim(),
-                    url: item.href
-                });
+        const addCourse = (name, url) => {
+            const cleanName = (name || '').replace(/\s+/g, ' ').trim();
+            const cleanUrl = (url || '').trim();
+            if (!cleanName || !cleanUrl) return;
+            if (seenUrls.has(cleanUrl)) return;
+            seenUrls.add(cleanUrl);
+            results.push({ name: cleanName, url: cleanUrl });
+        };
+
+        // 1. New Teachable library cards (/l/products?enrolled=true)
+        const newCards = document.querySelectorAll('a[id^="heap_product-card-cta_"][data-heap-enrollmentstate="enrolled"]');
+        newCards.forEach(item => {
+            const titleEl = item.querySelector('h2.ProductTitle, .ProductTitle, h2, h3');
+            if (titleEl) {
+                addCourse(titleEl.textContent, item.href);
             }
         });
-        return purchasedCourses;
 
+        // 2. Legacy Teachable library cards (MyLibraryProductTile)
+        if (results.length === 0) {
+            const legacyItems = document.querySelectorAll('a[data-sentry-component="MyLibraryProductTile"]');
+            legacyItems.forEach(item => {
+                const titleEl = item.querySelector('p.MyLibraryProductTileName, h2, h3');
+                if (titleEl) {
+                    addCourse(titleEl.textContent, item.href);
+                }
+            });
+        }
+
+        // 3. New Teachable dashboard "Resume course" tiles fallback (/l/dashboard)
+        if (results.length === 0) {
+            const dashTiles = document.querySelectorAll('[data-testid="dashboard-tile"], .InProgressCourseTile');
+            dashTiles.forEach(tile => {
+                const link = tile.closest('a[href*="/courses/"]') || tile.querySelector('a[href*="/courses/"]');
+                if (!link) return;
+                const titleEl = tile.querySelector('h2, h3, .ProductTitle, p');
+                if (titleEl) {
+                    addCourse(titleEl.textContent, link.href);
+                }
+            });
+        }
+
+        // 4. Classic Teachable v1 course-listing fallback
+        if (results.length === 0) {
+            const classicListings = document.querySelectorAll('.course-listing');
+            classicListings.forEach(card => {
+                const link = card.querySelector('a[href*="/courses/"]') || card.closest('a[href*="/courses/"]');
+                const dataUrl = card.getAttribute('data-course-url');
+                const href = link ? link.href : (dataUrl ? new URL(dataUrl, location.origin).href : '');
+                const titleEl = card.querySelector('.course-listing-title, h2, h3');
+                if (href && titleEl) {
+                    addCourse(titleEl.textContent, href);
+                }
+            });
+        }
+
+        const nextPageUrls = [];
+        document.querySelectorAll('a[href*="page="]').forEach(a => {
+            try {
+                const u = new URL(a.href, location.origin);
+                if (u.origin === location.origin && /\/l\/products/i.test(u.pathname)) {
+                    nextPageUrls.push(u.href);
+                }
+            } catch (_) { }
+        });
+
+        return { results, nextPageUrls: Array.from(new Set(nextPageUrls)) };
     });
+}
+
+async function getCourses(page, baseUrl) {
+    console.log("Retrieving courses list...");
+
+    let origin = baseUrl;
+    try {
+        origin = new URL(baseUrl).origin;
+    } catch (_) {
+        try {
+            origin = new URL(page.url()).origin;
+        } catch (__) { }
+    }
+
+    // Check current page first (legacy or already on /l/products?enrolled=true)
+    let pageData = await extractTeachableCoursesFromPage(page);
+
+    // New Teachable redirects root -> /l/dashboard (without full library).
+    // Navigating to /courses/enrolled lands cleanly on /l/products?enrolled=true (or legacy enrolled library).
+    if (pageData.results.length === 0 || !/\/l\/products\b/i.test(page.url())) {
+        const enrolledUrl = `${origin}/courses/enrolled`;
+        await page.goto(enrolledUrl, { waitUntil: 'networkidle2', timeout: 25000 }).catch(() => { });
+        pageData = await extractTeachableCoursesFromPage(page);
+    }
+
+    const allCourses = [...pageData.results];
+    const seenUrls = new Set(allCourses.map(c => c.url));
+    const visitedPages = new Set([page.url()]);
+    const queue = (pageData.nextPageUrls || []).filter(u => !visitedPages.has(u));
+
+    let pageCount = 1;
+    while (queue.length > 0 && pageCount < 20) {
+        const nextUrl = queue.shift();
+        if (visitedPages.has(nextUrl)) continue;
+        visitedPages.add(nextUrl);
+        pageCount++;
+
+        await page.goto(nextUrl, { waitUntil: 'networkidle2', timeout: 25000 }).catch(() => { });
+        const more = await extractTeachableCoursesFromPage(page);
+        for (const c of more.results) {
+            if (!seenUrls.has(c.url)) {
+                seenUrls.add(c.url);
+                allCourses.push(c);
+            }
+        }
+        for (const u of (more.nextPageUrls || [])) {
+            if (!visitedPages.has(u) && !queue.includes(u)) {
+                queue.push(u);
+            }
+        }
+    }
 
     // Sort courses by name
-    courses.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+    allCourses.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
 
-    return courses;
+    return allCourses;
 }
 
 async function getStructure(page, courseUrl) {
     await page.goto(courseUrl, { waitUntil: 'networkidle2' });
 
+    // Classic/Next.js Teachable /courses/enrolled/<id> overview pages list lecture links
+    // without rendering .course-sidebar. Jump into the first lecture page to read the sidebar curriculum.
+    const hasSidebar = await page.$('.course-sidebar h2');
+    if (!hasSidebar) {
+        const firstLectureUrl = await page.evaluate(() => {
+            const link = document.querySelector('a[href*="/lectures/"]');
+            return link ? link.href : null;
+        });
+        if (firstLectureUrl) {
+            await page.goto(firstLectureUrl, { waitUntil: 'networkidle2' });
+        }
+    }
+
     const structuredData = await page.evaluate(() => {
         const structure = {};
 
         // ===== COURSE TITLE =====
-        const courseTitleEl = document.querySelector('.course-sidebar h2');
+        const courseTitleEl = document.querySelector('.course-sidebar h2') || document.querySelector('h1.heading, main h1, h1');
         if (!courseTitleEl) {
             throw new Error('Course title not found');
         }

@@ -387,7 +387,8 @@ ipcMain.on('start-archive', async (event, data) => {
     includeMedia,
     audioOnly,
     localWhisper,
-    whisperLang
+    whisperLang,
+    selectedFiles
   } = data;
   const finalOutPath = toLongPath(downloadPath || path.resolve(process.cwd(), 'output'));
   const resolvedCookiesPath = cookiesPath ? toLongPath(cookiesPath) : null;
@@ -610,6 +611,7 @@ async function processSingleFromJsonManifest(jsonPath, targetDir, options) {
     const subsOnly = wantTranscripts && !wantMedia;
     let result;
     if (subsOnly) {
+      sendStatus('downloading', 'Checking subtitles...');
       const { processJsonFile: processTranscriptsFile } = require('../core/jsonToTranscripts');
       result = await processTranscriptsFile(jsonPath, null, {
         outputDir: targetDir,
@@ -649,17 +651,28 @@ async function processSingleFromJsonManifest(jsonPath, targetDir, options) {
       );
     }
   } else {
-    sendLog(`Download batch script generated: ${batPath}`, 'success');
-    sendStatus('downloading', wantMedia ? 'Downloading media assets...' : 'Downloading transcripts...');
+    sendLog(wantMedia ? `Download batch script generated: ${batPath}` : `Subtitle check script generated: ${batPath}`, wantMedia ? 'success' : 'info');
+    sendStatus('downloading', wantMedia ? 'Downloading media assets...' : 'Checking subtitles...');
 
-    const success = await downloader.runBatchDownload(batPath, {
-      onLog: (line, type) => sendLog(line, type),
-      onProgress: (percent) => sendProgress(percent),
-      onStatus: (state, text) => sendStatus(state, text)
-    });
+    try {
+      const success = await downloader.runBatchDownload(batPath, {
+        onLog: (line, type) => sendLog(line, type),
+        onProgress: (percent) => sendProgress(percent),
+        onStatus: (state, text) => sendStatus(state, text)
+      });
 
-    if (success === false || isFromJsonCancelled) {
-      return { cancelled: true };
+      if (success === false || isFromJsonCancelled) {
+        return { cancelled: true };
+      }
+    } catch (batchErr) {
+      if (isFromJsonCancelled) {
+        return { cancelled: true };
+      }
+      if (wantTranscripts && !wantMedia && localWhisper) {
+        sendLog(`⚠ Subtitle check exited with error (${batchErr.message}); continuing to local Whisper transcription...`, 'warning');
+      } else {
+        throw batchErr;
+      }
     }
   }
 
@@ -677,10 +690,11 @@ async function processSingleFromJsonManifest(jsonPath, targetDir, options) {
   return { cancelled: isFromJsonCancelled, batPath };
 }
 
-// IPC Handler: Start Download directly from local course.json manifest or folder of manifests
+// IPC Handler: Start Download directly from local course.json manifest, folder of manifests, or folder of media files
 ipcMain.on('start-from-json', async (event, data) => {
   let {
     jsonPath,
+    selectedFiles,
     downloadPath,
     cookiesPath,
     audioOnly,
@@ -721,95 +735,190 @@ ipcMain.on('start-from-json', async (event, data) => {
   try {
     sendStatus('downloading', 'Preparing download tasks...');
     const scan = scanCourseManifests(jsonPath, process.cwd());
-    if (!scan || !Array.isArray(scan.manifests) || scan.manifests.length === 0) {
-      throw new Error('No valid course manifest JSON files found in the selected path.');
+    if (!scan) {
+      throw new Error('Selected path does not exist or could not be scanned.');
     }
 
-    const manifests = scan.manifests;
-    const totalCourses = manifests.length;
     const customOutRoot = (downloadPath && downloadPath.trim()) ? toLongPath(path.resolve(downloadPath.trim())) : null;
-
-    if (scan.isDirectory) {
-      sendLog(`Batch folder loaded: ${scan.rootPath} (${totalCourses} course manifest(s), ${scan.lessonCount} total lessons).`, 'info');
-    }
-
     const batPaths = [];
+    let totalCourses = 0;
     let succeeded = 0;
     let failed = 0;
 
-    for (let idx = 0; idx < totalCourses; idx++) {
-      if (isFromJsonCancelled) break;
-      const manifest = manifests[idx];
-      const coursePrefix = totalCourses > 1 ? `[Course ${idx + 1}/${totalCourses}] ` : '';
-
-      if (totalCourses > 1) {
-        sendLog(`${coursePrefix}Starting: ${manifest.courseName}`, 'info');
+    if (scan.mode === 'media') {
+      let groups = Array.isArray(scan.mediaGroups) ? scan.mediaGroups : [];
+      if (groups.length === 0) {
+        throw new Error('No valid course manifest JSON files or local video/audio files found in the selected path.');
       }
 
-      let targetDir;
-      if (customOutRoot) {
-        if (scan.isDirectory) {
-          const relDir = path.relative(scan.rootPath, path.dirname(manifest.filePath));
-          targetDir = relDir && !relDir.startsWith('..')
-            ? path.join(customOutRoot, relDir)
-            : path.join(customOutRoot, path.basename(path.dirname(manifest.filePath)));
-        } else {
-          targetDir = customOutRoot;
+      if (Array.isArray(selectedFiles)) {
+        const selectedSet = new Set(
+          selectedFiles
+            .filter(f => typeof f === 'string' && f.trim())
+            .map(f => f.trim())
+        );
+        groups = groups.filter(g =>
+          selectedSet.has(g.id) ||
+          selectedSet.has(g.folderPath) ||
+          selectedSet.has(toLongPath(path.resolve(g.folderPath)))
+        );
+        if (groups.length === 0) {
+          throw new Error('No course folders selected for transcription.');
         }
-      } else {
-        targetDir = path.dirname(manifest.filePath);
       }
 
-      const scaledProgress = totalCourses > 1
-        ? (pct) => sendProgress(Math.min(99, Math.round(((idx + (Math.max(0, Math.min(100, pct)) / 100)) / totalCourses) * 100)))
-        : sendProgress;
+      if (!wantTranscripts || !localWhisper) {
+        throw new Error('Local media folders require Transcripts and "Generate missing transcripts locally" to be enabled.');
+      }
 
-      try {
-        const res = await processSingleFromJsonManifest(manifest.filePath, targetDir, {
-          cookiesPath,
-          audioOnly,
-          wantDownloads,
-          wantTranscripts,
-          wantMedia,
-          localWhisper,
-          whisperLang,
-          sendLog: (msg, type) => sendLog(totalCourses > 1 ? `${coursePrefix}${msg}` : msg, type),
-          sendProgress: scaledProgress,
-          sendStatus
-        });
+      totalCourses = groups.length;
+      const totalMediaCount = groups.reduce((sum, g) => sum + g.lessonCount, 0);
+      const countLabel = totalCourses < scan.mediaGroups.length
+        ? `${totalCourses}/${scan.mediaGroups.length} selected folder(s)`
+        : `${totalCourses} folder(s)`;
+      sendLog(`Local media folder loaded: ${scan.rootPath} (${countLabel}, ${totalMediaCount} media file(s)).`, 'info');
 
-        if (res?.cancelled || isFromJsonCancelled) {
-          sendLog('Download was stopped by user.', 'warning');
-          sendStatus('cancelled', 'Stopped');
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('archive-complete', { success: false, cancelled: true });
-          }
-          return;
-        }
-
-        if (res?.batPath) batPaths.push(res.batPath);
-        succeeded++;
-        if (totalCourses > 1) {
-          sendProgress(Math.min(99, Math.round(((idx + 1) / totalCourses) * 100)));
-        }
-      } catch (courseErr) {
+      const { runLocalMediaTranscription } = require('../core/localTranscriber');
+      for (let idx = 0; idx < totalCourses; idx++) {
         if (isFromJsonCancelled) break;
-        failed++;
-        if (totalCourses === 1) {
-          throw courseErr;
+        const group = groups[idx];
+        const coursePrefix = totalCourses > 1 ? `[Folder ${idx + 1}/${totalCourses}] ` : '';
+
+        if (totalCourses > 1) {
+          sendLog(`${coursePrefix}Starting: ${group.courseName} (${group.lessonCount} file(s))`, 'info');
         }
-        sendLog(`${coursePrefix}Error for "${manifest.courseName}": ${courseErr.message}`, 'error');
+
+        const scaledProgress = totalCourses > 1
+          ? (pct) => sendProgress(Math.min(99, Math.round(((idx + (Math.max(0, Math.min(100, pct)) / 100)) / totalCourses) * 100)))
+          : sendProgress;
+
+        try {
+          await runLocalMediaTranscription(group.mediaFiles, scan.rootPath, customOutRoot || scan.rootPath, {
+            lang: whisperLang || 'pl',
+            signal: fromJsonAbortController ? fromJsonAbortController.signal : undefined,
+            onLog: (msg, type) => sendLog(totalCourses > 1 ? `${coursePrefix}${msg}` : msg, type),
+            onProgress: scaledProgress,
+            onStatus: sendStatus
+          });
+          if (isFromJsonCancelled) break;
+          succeeded++;
+          if (totalCourses > 1) {
+            sendProgress(Math.min(99, Math.round(((idx + 1) / totalCourses) * 100)));
+          }
+        } catch (groupErr) {
+          if (isFromJsonCancelled || /cancelled/i.test(groupErr.message)) {
+            isFromJsonCancelled = true;
+            break;
+          }
+          failed++;
+          if (totalCourses === 1) throw groupErr;
+          sendLog(`${coursePrefix}Error for "${group.courseName}": ${groupErr.message}`, 'error');
+        }
+      }
+    } else {
+      let manifests = Array.isArray(scan.manifests) ? scan.manifests : [];
+      if (manifests.length === 0) {
+        throw new Error('No valid course manifest JSON files or local video/audio files found in the selected path.');
+      }
+
+      if (Array.isArray(selectedFiles)) {
+        const selectedSet = new Set(
+          selectedFiles
+            .filter(f => typeof f === 'string' && f.trim())
+            .map(f => toLongPath(path.resolve(f.trim())))
+        );
+        manifests = manifests.filter(m => selectedSet.has(toLongPath(path.resolve(m.filePath))));
+        if (manifests.length === 0) {
+          throw new Error('No courses selected for download.');
+        }
+      }
+
+      totalCourses = manifests.length;
+      const selectedLessonCount = manifests.reduce((sum, m) => sum + (m.lessonCount || 0), 0);
+
+      if (scan.isDirectory) {
+        const countLabel = totalCourses < scan.manifests.length
+          ? `${totalCourses}/${scan.manifests.length} selected course manifest(s)`
+          : `${totalCourses} course manifest(s)`;
+        sendLog(`Batch folder loaded: ${scan.rootPath} (${countLabel}, ${selectedLessonCount} total lessons).`, 'info');
+      }
+
+      for (let idx = 0; idx < totalCourses; idx++) {
+        if (isFromJsonCancelled) break;
+        const manifest = manifests[idx];
+        const coursePrefix = totalCourses > 1 ? `[Course ${idx + 1}/${totalCourses}] ` : '';
+
+        if (totalCourses > 1) {
+          sendLog(`${coursePrefix}Starting: ${manifest.courseName}`, 'info');
+        }
+
+        let targetDir;
+        if (customOutRoot) {
+          if (scan.isDirectory) {
+            const relDir = path.relative(scan.rootPath, path.dirname(manifest.filePath));
+            targetDir = relDir && !relDir.startsWith('..')
+              ? path.join(customOutRoot, relDir)
+              : path.join(customOutRoot, path.basename(path.dirname(manifest.filePath)));
+          } else {
+            targetDir = customOutRoot;
+          }
+        } else {
+          targetDir = path.dirname(manifest.filePath);
+        }
+
+        const scaledProgress = totalCourses > 1
+          ? (pct) => sendProgress(Math.min(99, Math.round(((idx + (Math.max(0, Math.min(100, pct)) / 100)) / totalCourses) * 100)))
+          : sendProgress;
+
+        try {
+          const res = await processSingleFromJsonManifest(manifest.filePath, targetDir, {
+            cookiesPath,
+            audioOnly,
+            wantDownloads,
+            wantTranscripts,
+            wantMedia,
+            localWhisper,
+            whisperLang,
+            sendLog: (msg, type) => sendLog(totalCourses > 1 ? `${coursePrefix}${msg}` : msg, type),
+            sendProgress: scaledProgress,
+            sendStatus
+          });
+
+          if (res?.cancelled || isFromJsonCancelled) {
+            sendLog('Download was stopped by user.', 'warning');
+            sendStatus('cancelled', 'Stopped');
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('archive-complete', { success: false, cancelled: true });
+            }
+            return;
+          }
+
+          if (res?.batPath) batPaths.push(res.batPath);
+          succeeded++;
+          if (totalCourses > 1) {
+            sendProgress(Math.min(99, Math.round(((idx + 1) / totalCourses) * 100)));
+          }
+        } catch (courseErr) {
+          if (isFromJsonCancelled) break;
+          failed++;
+          if (totalCourses === 1) {
+            throw courseErr;
+          }
+          sendLog(`${coursePrefix}Error for "${manifest.courseName}": ${courseErr.message}`, 'error');
+        }
       }
     }
 
     if (!isFromJsonCancelled) {
       if (totalCourses > 1) {
         sendLog(
-          `Batch complete: ${succeeded}/${totalCourses} course(s) processed${failed > 0 ? `, ${failed} failed` : ''}.`,
+          `Batch complete: ${succeeded}/${totalCourses} item(s) processed${failed > 0 ? `, ${failed} failed` : ''}.`,
           failed > 0 && succeeded === 0 ? 'error' : (failed > 0 ? 'warning' : 'success')
         );
       } else {
-        sendLog('All selected items from the course manifest are complete.', 'success');
+        sendLog(scan.mode === 'media'
+          ? 'Local media transcription complete.'
+          : 'All selected items from the course manifest are complete.', 'success');
       }
       sendProgress(100);
       sendStatus('completed', 'Done');

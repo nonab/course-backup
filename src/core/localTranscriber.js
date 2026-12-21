@@ -2,6 +2,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
+const { refreshVideoUrl } = require('./extractors');
 const {
     checkTool,
     registerActiveProcess,
@@ -281,7 +282,7 @@ function auditMissingTranscripts(jsonPath, targetDir, options = {}) {
     let existingCount = 0;
     const missingItems = [];
 
-    const checkEntry = ({ fileTitle, videoUrl, referer }) => {
+    const checkEntry = ({ fileTitle, videoUrl, referer, lessonUrl }) => {
         if (!fileTitle || !videoUrl) return;
         const outTxtPath = path.join(targetDir, `${fileTitle}.txt`);
         if (seenOutPaths.has(outTxtPath)) return;
@@ -298,6 +299,7 @@ function auditMissingTranscripts(jsonPath, targetDir, options = {}) {
             fileTitle,
             videoUrl,
             referer: referer || '',
+            lessonUrl: lessonUrl || '',
             localMediaPath,
             outTxtPath,
             outSrtPath: path.join(targetDir, `${fileTitle}.srt`),
@@ -348,7 +350,8 @@ function auditMissingTranscripts(jsonPath, targetDir, options = {}) {
                     checkEntry({
                         fileTitle,
                         videoUrl: downloadUrl,
-                        referer
+                        referer,
+                        lessonUrl: lesson.url || ''
                     });
                 }
             }
@@ -441,27 +444,77 @@ function resolveToolExecutable(toolRes, fallbackName) {
 }
 
 /**
- * Generates .txt and .srt transcripts locally using whisper-cli (whisper.cpp) + ffmpeg + yt-dlp
- * for all lessons missing native platform subtitles, deleting temporary audio after each item.
+ * Audits a list of local media file paths (without a JSON manifest) to see which
+ * ones do not yet have any .vtt, .srt, or .txt transcript on disk.
  */
-async function runLocalTranscription(jsonPath, targetDir, options = {}) {
+function auditMediaFiles(mediaFiles, sourceRootDir, targetRootDir, options = {}) {
+    const lang = (options && options.lang) ? String(options.lang).trim() : 'auto';
+    if (!Array.isArray(mediaFiles) || mediaFiles.length === 0) {
+        return { totalVideoItems: 0, existingCount: 0, missingItems: [] };
+    }
+
+    const dirCache = new Map();
+    const getDirFiles = (dir) => {
+        if (dirCache.has(dir)) return dirCache.get(dir);
+        const list = (dir && fs.existsSync(dir)) ? fs.readdirSync(dir) : [];
+        dirCache.set(dir, list);
+        return list;
+    };
+
+    const seenOutPaths = new Set();
+    let totalVideoItems = 0;
+    let existingCount = 0;
+    const missingItems = [];
+
+    for (const mediaPath of mediaFiles) {
+        if (!mediaPath || !isRegularFile(mediaPath)) continue;
+        const srcDir = path.dirname(mediaPath);
+        const ext = path.extname(mediaPath);
+        const fileTitle = path.basename(mediaPath, ext);
+        if (!fileTitle) continue;
+
+        let outDir = srcDir;
+        if (targetRootDir && sourceRootDir && path.resolve(targetRootDir) !== path.resolve(sourceRootDir)) {
+            const relDir = path.relative(sourceRootDir, srcDir);
+            outDir = relDir && !relDir.startsWith('..')
+                ? path.join(targetRootDir, relDir)
+                : targetRootDir;
+        }
+
+        const outTxtPath = path.join(outDir, `${fileTitle}.txt`);
+        if (seenOutPaths.has(outTxtPath)) continue;
+        seenOutPaths.add(outTxtPath);
+
+        totalVideoItems++;
+        if (hasExistingTranscript(getDirFiles(outDir), outDir, fileTitle, lang)) {
+            existingCount++;
+            continue;
+        }
+
+        missingItems.push({
+            fileTitle,
+            videoUrl: '',
+            referer: '',
+            localMediaPath: mediaPath,
+            outTxtPath,
+            outSrtPath: path.join(outDir, `${fileTitle}.srt`),
+            outVttPath: path.join(outDir, `${fileTitle}.vtt`)
+        });
+    }
+
+    return { totalVideoItems, existingCount, missingItems };
+}
+
+/**
+ * Shared Whisper transcription runner over already-audited missing items.
+ */
+async function transcribeMissingItems(audit, tmpDir, options = {}) {
     const onLog = options.onLog || (() => {});
     const onProgress = options.onProgress || (() => {});
     const onStatus = options.onStatus || (() => {});
     const lang = (options.lang || 'pl').trim() || 'pl';
     const signal = options.signal || null;
     const formats = normalizeOutputFormats(options.formats);
-
-    const audit = auditMissingTranscripts(jsonPath, targetDir, { lang });
-    if (audit.totalVideoItems === 0) {
-        onLog('[Whisper] No video lessons found in course manifest.', 'info');
-        return { generated: 0, failed: 0, skippedExisting: 0, totalMissing: 0 };
-    }
-
-    if (audit.missingItems.length === 0) {
-        onLog(`[Whisper] All ${audit.totalVideoItems} video lesson(s) already have transcripts. Nothing to generate.`, 'success');
-        return { generated: 0, failed: 0, skippedExisting: audit.existingCount, totalMissing: 0 };
-    }
 
     const whisperDeps = await findWhisperDependencies(options);
     if (!whisperDeps.allOk) {
@@ -487,11 +540,6 @@ async function runLocalTranscription(jsonPath, targetDir, options = {}) {
         }
     }
 
-    if (!fs.existsSync(targetDir)) {
-        fs.mkdirSync(targetDir, { recursive: true });
-    }
-
-    const tmpDir = path.join(targetDir, '.tmp_whisper');
     fs.mkdirSync(tmpDir, { recursive: true });
 
     const total = audit.missingItems.length;
@@ -513,7 +561,7 @@ async function runLocalTranscription(jsonPath, targetDir, options = {}) {
     const fallbackChain = hasVulkanBackend ? ['default', 'no-coopmat', 'cpu'] : ['default', 'cpu'];
     let preferredMode = 'default';
 
-    onLog(`[Whisper] Found ${total} lesson(s) missing platform transcripts (${audit.existingCount} already covered). Language: ${lang}.`, 'info');
+    onLog(`[Whisper] Found ${total} lesson(s) missing transcripts (${audit.existingCount} already covered). Language: ${lang}.`, 'info');
     onStatus('downloading', `Transcribing locally (0/${total})...`);
 
     let generated = 0;
@@ -582,17 +630,23 @@ async function runLocalTranscription(jsonPath, targetDir, options = {}) {
 
                 // 1. Download lightest audio stream only when local media file doesn't exist
                 if (!audioSource) {
+                    const refreshed = await refreshVideoUrl(item.videoUrl, {
+                        referer: item.referer || '',
+                        lessonUrl: item.lessonUrl || ''
+                    });
+                    const downloadTargetUrl = refreshed.mediaUrl;
+                    const downloadReferer = refreshed.referer;
                     const ytdlpArgs = [
                         '--no-warnings',
                         '--no-update',
                         '--newline',
-                        ...(item.referer ? ['--referer', item.referer] : []),
+                        ...(downloadReferer ? ['--referer', downloadReferer] : []),
                         '-f', 'ba/w/b[height<=480]/b',
                         '-x',
                         '--audio-format', 'mp3',
                         '--audio-quality', '5',
                         '-o', path.join(tmpDir, `${asciiKey}.%(ext)s`),
-                        item.videoUrl
+                        downloadTargetUrl
                     ];
                     await runProcess(ytdlpExe, ytdlpArgs, { cwd: tmpDir, signal });
                     audioSource = fs.existsSync(tempMp3Path) ? tempMp3Path : null;
@@ -648,9 +702,9 @@ async function runLocalTranscription(jsonPath, targetDir, options = {}) {
                 await invokeWhisper(whisperArgs, tempOutFiles, label);
 
                 const destMap = {
-                    txt: item.outTxtPath || path.join(targetDir, `${item.fileTitle}.txt`),
-                    srt: item.outSrtPath || path.join(targetDir, `${item.fileTitle}.srt`),
-                    vtt: item.outVttPath || path.join(targetDir, `${item.fileTitle}.vtt`)
+                    txt: item.outTxtPath,
+                    srt: item.outSrtPath,
+                    vtt: item.outVttPath
                 };
                 const savedNames = [];
                 let anyEmptyWarning = false;
@@ -660,13 +714,14 @@ async function runLocalTranscription(jsonPath, targetDir, options = {}) {
                     const producedFile = fs.existsSync(primaryOut)
                         ? primaryOut
                         : (fs.existsSync(altOut) ? altOut : null);
-                    if (!producedFile) continue;
+                    if (!producedFile || !destMap[ext]) continue;
 
                     const content = fs.readFileSync(producedFile, 'utf8').trim();
                     if (!content && !anyEmptyWarning) {
                         anyEmptyWarning = true;
                         onLog(`${label} Warning: Empty transcript produced for "${item.fileTitle}".`, 'warning');
                     }
+                    fs.mkdirSync(path.dirname(destMap[ext]), { recursive: true });
                     fs.writeFileSync(destMap[ext], (content ? content + '\n' : ''), 'utf8');
                     savedNames.push(path.basename(destMap[ext]));
                 }
@@ -684,7 +739,6 @@ async function runLocalTranscription(jsonPath, targetDir, options = {}) {
                 failed++;
                 onLog(`${label} Failed for "${item.fileTitle}": ${err.message}`, 'error');
             } finally {
-                // Always clean up per-lesson temporary audio/text files immediately
                 if (!item.localMediaPath) {
                     safeUnlink(tempMp3Path);
                 }
@@ -711,11 +765,62 @@ async function runLocalTranscription(jsonPath, targetDir, options = {}) {
     return { generated, failed, skippedExisting: audit.existingCount, totalMissing: total };
 }
 
+/**
+ * Generates .txt and .srt transcripts locally using whisper-cli (whisper.cpp) + ffmpeg + yt-dlp
+ * for all lessons missing native platform subtitles, deleting temporary audio after each item.
+ */
+async function runLocalTranscription(jsonPath, targetDir, options = {}) {
+    const onLog = options.onLog || (() => {});
+    const lang = (options.lang || 'pl').trim() || 'pl';
+
+    const audit = auditMissingTranscripts(jsonPath, targetDir, { lang });
+    if (audit.totalVideoItems === 0) {
+        onLog('[Whisper] No video lessons found in course manifest.', 'info');
+        return { generated: 0, failed: 0, skippedExisting: 0, totalMissing: 0 };
+    }
+
+    if (audit.missingItems.length === 0) {
+        onLog(`[Whisper] All ${audit.totalVideoItems} video lesson(s) already have transcripts. Nothing to generate.`, 'success');
+        return { generated: 0, failed: 0, skippedExisting: audit.existingCount, totalMissing: 0 };
+    }
+
+    if (!fs.existsSync(targetDir)) {
+        fs.mkdirSync(targetDir, { recursive: true });
+    }
+
+    const tmpDir = path.join(targetDir, '.tmp_whisper');
+    return await transcribeMissingItems(audit, tmpDir, options);
+}
+
+/**
+ * Generates .txt and .srt transcripts directly from local video/audio files (without a JSON manifest).
+ */
+async function runLocalMediaTranscription(mediaFiles, sourceRootDir, targetRootDir, options = {}) {
+    const onLog = options.onLog || (() => {});
+    const lang = (options.lang || 'pl').trim() || 'pl';
+
+    const audit = auditMediaFiles(mediaFiles, sourceRootDir, targetRootDir, { lang });
+    if (audit.totalVideoItems === 0) {
+        onLog('[Whisper] No valid local media files found in selection.', 'info');
+        return { generated: 0, failed: 0, skippedExisting: 0, totalMissing: 0 };
+    }
+
+    if (audit.missingItems.length === 0) {
+        onLog(`[Whisper] All ${audit.totalVideoItems} local media file(s) already have transcripts. Nothing to generate.`, 'success');
+        return { generated: 0, failed: 0, skippedExisting: audit.existingCount, totalMissing: 0 };
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cb-whisper-'));
+    return await transcribeMissingItems(audit, tmpDir, options);
+}
+
 module.exports = {
     findWhisperDependencies,
     getOptimalCpuThreads,
     auditMissingTranscripts,
+    auditMediaFiles,
     runLocalTranscription,
+    runLocalMediaTranscription,
     hasExistingTranscript,
     findExistingMediaFile
 };

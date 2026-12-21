@@ -121,7 +121,7 @@
       </a>
       <div class="flex items-center gap-1.5 text-xs text-slate-400 shrink-0 ml-1">
         <span id="statusIndicator" class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0"></span>
-        <span id="statusLabel" class="max-w-[140px] truncate font-medium text-slate-300">Ready to Backup</span>
+        <span id="statusLabel" class="max-w-[200px] truncate font-medium text-slate-300">Ready to Backup</span>
       </div>
     </div>
   </header>
@@ -325,6 +325,10 @@
               <span id="jsonCourseTitle" class="text-xs font-medium text-slate-200 truncate">Course Title</span>
               <span id="jsonCourseLessons" class="text-[10px] text-slate-400 font-mono">0 lessons ready</span>
             </div>
+            <button id="btnSelectFolderCourses" type="button"
+              class="hidden px-2 py-1 bg-indigo-600/25 hover:bg-indigo-600/45 text-indigo-300 rounded text-[11px] font-medium transition-colors border border-indigo-500/30 shrink-0 cursor-pointer">
+              Select...
+            </button>
           </div>
         </div>
 
@@ -483,7 +487,7 @@
       </div>
 
       <!-- Manual Input & Optional Question -->
-      <div class="flex flex-col gap-2 shrink-0 border-t border-slate-800 pt-3">
+      <div id="modalPromptInputSection" class="flex flex-col gap-2 shrink-0 border-t border-slate-800 pt-3">
         <p id="modalPromptQuestion"
           class="hidden text-[10px] text-slate-400 leading-relaxed max-h-12 overflow-y-auto custom-scrollbar select-text">
         </p>
@@ -613,6 +617,7 @@
     const jsonCourseBadge = document.getElementById('jsonCourseBadge');
     const jsonCourseTitle = document.getElementById('jsonCourseTitle');
     const jsonCourseLessons = document.getElementById('jsonCourseLessons');
+    const btnSelectFolderCourses = document.getElementById('btnSelectFolderCourses');
 
     const optStructureCheck = document.getElementById('optStructureCheck');
     const optStructureCard = document.getElementById('optStructureCard');
@@ -628,8 +633,13 @@
 
     let currentSourceMode = 'url'; // 'url' | 'from-json'
     let currentJsonIsDirectory = false;
+    let currentJsonMode = 'manifest'; // 'manifest' | 'media'
     let jsonSampleUrl = null;
     let urlStructureChecked = true;
+    let loadedFolderManifests = [];
+    let selectedManifestPaths = new Set();
+    let promptModalMode = 'engine'; // 'engine' | 'json-folder'
+    let folderConfirmCallback = null;
 
     function syncAudioOnlyState() {
       const mediaOn = optMediaCheck && optMediaCheck.checked;
@@ -775,21 +785,236 @@
       });
     }
 
+    function escapeHtml(str) {
+      return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function updateJsonBadgeSummary(fallbackRes = null) {
+      if (currentJsonIsDirectory && loadedFolderManifests.length > 0) {
+        const selectedList = loadedFolderManifests.filter(m => selectedManifestPaths.has(m.filePath));
+        const selectedLessons = selectedList.reduce((sum, m) => sum + (m.lessonCount || 0), 0);
+        const selectedFiles = selectedList.reduce((sum, m) => sum + (m.downloadableCount || 0), 0);
+        const filesSummary = selectedFiles > 0 ? ` · ${selectedFiles} file(s)` : '';
+        const unitLabel = currentJsonMode === 'media' ? 'folder(s)' : 'course(s)';
+        const itemLabel = currentJsonMode === 'media' ? 'media file(s)' : 'lesson(s)';
+        jsonCourseLessons.textContent = `${selectedList.length}/${loadedFolderManifests.length} ${unitLabel} · ${selectedLessons} ${itemLabel}${filesSummary}`;
+        if (btnSelectFolderCourses) {
+          btnSelectFolderCourses.classList.toggle('hidden', loadedFolderManifests.length <= 1);
+        }
+      } else if (fallbackRes) {
+        const filesSummary = fallbackRes.downloadableCount > 0 ? ` · ${fallbackRes.downloadableCount} file(s)` : '';
+        jsonCourseLessons.textContent = `${fallbackRes.lessonCount || 0} lesson(s)${filesSummary}`;
+        if (btnSelectFolderCourses) btnSelectFolderCourses.classList.add('hidden');
+      }
+      validateForm();
+    }
+
+    function openFolderCourseSelector(manifests) {
+      if (!Array.isArray(manifests) || manifests.length === 0) return;
+
+      promptModalMode = 'json-folder';
+      const modalTitle = document.getElementById('modalTitle');
+      const modalSubtitle = document.getElementById('modalSubtitle');
+      const courseArea = document.getElementById('modalCourseArea');
+      const inputSection = document.getElementById('modalPromptInputSection');
+
+      if (inputSection) inputSection.classList.add('hidden');
+      modalPromptQuestion.classList.add('hidden');
+      modalPromptQuestion.textContent = '';
+
+      if (modalTitle) modalTitle.textContent = 'Select Courses from Folder';
+      if (modalSubtitle) modalSubtitle.textContent = 'All courses are selected by default. Click to toggle any you want to skip.';
+      btnModalSubmit.textContent = 'Confirm Selection';
+
+      courseArea.innerHTML = '';
+      courseArea.classList.remove('hidden');
+
+      const tempSelected = new Set(
+        selectedManifestPaths.size > 0
+          ? Array.from(selectedManifestPaths).filter(p => manifests.some(m => m.filePath === p))
+          : manifests.map(m => m.filePath)
+      );
+
+      const topControls = document.createElement('div');
+      topControls.className = 'mb-2 flex flex-col gap-1.5 shrink-0';
+      topControls.innerHTML = `
+        <div class="relative">
+          <span class="absolute inset-y-0 left-0 pl-2.5 flex items-center pointer-events-none text-slate-500">
+            <i data-lucide="search" class="w-3.5 h-3.5"></i>
+          </span>
+          <input type="text" id="courseSearch" placeholder="Filter courses by name or path..."
+            class="w-full bg-[#080c14] border border-slate-800 rounded-md py-1.5 pl-8 pr-3 text-xs focus:outline-none focus:border-indigo-500 text-slate-200 select-text">
+        </div>
+        <div class="flex items-center justify-between text-[11px] px-0.5">
+          <span id="folderSelectionCounter" class="text-slate-400 font-mono">0 / ${manifests.length} selected</span>
+          <div class="flex items-center gap-2">
+            <button type="button" id="btnSelectAllFolderCourses" class="text-indigo-400 hover:text-indigo-300 font-medium cursor-pointer">Select All</button>
+            <span class="text-slate-700">|</span>
+            <button type="button" id="btnClearFolderCourses" class="text-slate-400 hover:text-slate-200 font-medium cursor-pointer">Clear</button>
+          </div>
+        </div>
+      `;
+      courseArea.appendChild(topControls);
+
+      const searchInput = topControls.querySelector('#courseSearch');
+      const counterEl = topControls.querySelector('#folderSelectionCounter');
+      const btnSelectAll = topControls.querySelector('#btnSelectAllFolderCourses');
+      const btnClearAll = topControls.querySelector('#btnClearFolderCourses');
+
+      const listContainer = document.createElement('div');
+      listContainer.className = 'flex-1 overflow-y-auto custom-scrollbar flex flex-col gap-1.5 max-h-[280px] pr-1';
+      courseArea.appendChild(listContainer);
+
+      const syncCards = () => {
+        const cards = listContainer.querySelectorAll('.course-card');
+        cards.forEach(card => {
+          const fp = card.dataset.filepath;
+          const checkIcon = card.querySelector('.check-icon');
+          const circleNum = card.querySelector('.circle-number');
+          const active = tempSelected.has(fp);
+
+          if (active) {
+            card.classList.add('border-indigo-500/60', 'bg-indigo-500/10');
+            checkIcon.classList.remove('hidden');
+            if (circleNum) {
+              circleNum.classList.add('bg-indigo-500/20', 'text-indigo-300', 'border-indigo-500/40');
+              circleNum.classList.remove('bg-[#080c14]', 'text-slate-400', 'border-slate-800');
+            }
+          } else {
+            card.classList.remove('border-indigo-500/60', 'bg-indigo-500/10');
+            checkIcon.classList.add('hidden');
+            if (circleNum) {
+              circleNum.classList.remove('bg-indigo-500/20', 'text-indigo-300', 'border-indigo-500/40');
+              circleNum.classList.add('bg-[#080c14]', 'text-slate-400', 'border-slate-800');
+            }
+          }
+        });
+        if (counterEl) {
+          counterEl.textContent = `${tempSelected.size} / ${manifests.length} selected`;
+        }
+        btnModalSubmit.disabled = tempSelected.size === 0;
+        btnModalSubmit.classList.toggle('opacity-50', tempSelected.size === 0);
+        btnModalSubmit.classList.toggle('cursor-not-allowed', tempSelected.size === 0);
+      };
+
+      manifests.forEach((manifest, index) => {
+        const card = document.createElement('div');
+        card.className = 'course-card w-full flex items-center justify-between p-2.5 rounded-md border border-slate-800 bg-[#080c14] hover:bg-slate-900/40 hover:border-slate-700 transition-colors text-left cursor-pointer group';
+        card.dataset.filepath = manifest.filePath;
+
+        const relPath = manifest.relativePath || manifest.filePath.split(/[\/]/).pop() || '';
+        const unitWord = manifest.isMediaGroup ? 'media file(s)' : 'lesson(s)';
+        const metaText = `${manifest.lessonCount || 0} ${unitWord}` +
+          (manifest.downloadableCount > 0 ? ` · ${manifest.downloadableCount} file(s)` : '') +
+          (relPath && !manifest.isMediaGroup ? ` · ${relPath}` : '');
+
+        card.innerHTML = `
+          <div class="flex items-center gap-2.5 min-w-0 flex-1">
+            <span class="circle-number w-5 h-5 rounded border border-slate-800 bg-[#080c14] text-[10px] font-mono flex items-center justify-center text-slate-400 shrink-0 transition-colors">
+              ${index + 1}
+            </span>
+            <div class="flex flex-col min-w-0 flex-1">
+              <span class="text-xs font-medium text-slate-200 group-hover:text-white transition-colors truncate">${escapeHtml(manifest.courseName || 'Untitled Course')}</span>
+              <span class="text-[10px] text-slate-500 group-hover:text-slate-400 transition-colors truncate font-mono mt-0.5">${escapeHtml(metaText)}</span>
+            </div>
+          </div>
+          <span class="check-icon hidden text-indigo-400 shrink-0 ml-2">
+            <i data-lucide="check-circle" class="w-3.5 h-3.5"></i>
+          </span>
+        `;
+
+        card.addEventListener('click', () => {
+          if (tempSelected.has(manifest.filePath)) {
+            tempSelected.delete(manifest.filePath);
+          } else {
+            tempSelected.add(manifest.filePath);
+          }
+          syncCards();
+        });
+
+        listContainer.appendChild(card);
+      });
+
+      if (searchInput) {
+        searchInput.addEventListener('input', () => {
+          const query = searchInput.value.toLowerCase().trim();
+          listContainer.querySelectorAll('.course-card').forEach(card => {
+            const text = card.textContent.toLowerCase();
+            card.classList.toggle('hidden', !text.includes(query));
+          });
+        });
+      }
+
+      if (btnSelectAll) {
+        btnSelectAll.addEventListener('click', () => {
+          manifests.forEach(m => tempSelected.add(m.filePath));
+          syncCards();
+        });
+      }
+
+      if (btnClearAll) {
+        btnClearAll.addEventListener('click', () => {
+          tempSelected.clear();
+          syncCards();
+        });
+      }
+
+      folderConfirmCallback = () => {
+        selectedManifestPaths = new Set(tempSelected);
+        updateJsonBadgeSummary();
+      };
+
+      syncCards();
+      if (window.lucide) lucide.createIcons();
+      promptModal.classList.remove('hidden');
+      setTimeout(() => searchInput && searchInput.focus(), 50);
+    }
+
     function handleJsonFileSelected(res) {
       if (!res || !res.filePath) return;
       if (res.isDirectory && (!res.courseCount || res.courseCount === 0)) {
-        log(`No valid course manifest JSON files found in folder: ${res.filePath}`, 'warning');
+        log(`No valid course manifest JSON files or local video/audio files found in folder: ${res.filePath}`, 'warning');
         return;
       }
       currentJsonIsDirectory = !!res.isDirectory;
+      currentJsonMode = res.mode === 'media' ? 'media' : 'manifest';
+
+      if (currentJsonMode === 'media') {
+        const groups = Array.isArray(res.mediaGroups) ? res.mediaGroups : [];
+        loadedFolderManifests = groups.map(g => ({
+          filePath: g.folderPath,
+          courseName: g.courseName,
+          lessonCount: g.lessonCount,
+          downloadableCount: 0,
+          relativePath: g.id,
+          isMediaGroup: true
+        }));
+        if (optTranscriptsCheck) optTranscriptsCheck.checked = true;
+        if (localWhisperCheck) localWhisperCheck.checked = true;
+        syncAudioOnlyState();
+        saveLayerPreferences();
+        log(`[Local Media] Detected ${groups.length} folder(s) (${res.lessonCount || 0} media file(s)) without course JSON manifests. Ready for local Whisper transcription.`, 'info');
+      } else {
+        loadedFolderManifests = (currentJsonIsDirectory && Array.isArray(res.manifests)) ? res.manifests : [];
+      }
+
+      selectedManifestPaths = new Set(loadedFolderManifests.map(m => m.filePath));
+
       jsonManifestPath.value = res.filePath;
       jsonSampleUrl = res.sampleUrl || null;
       jsonCourseTitle.textContent = res.courseName || (currentJsonIsDirectory ? 'Course Folder' : 'Course Manifest');
-      const filesSummary = res.downloadableCount > 0 ? ` · ${res.downloadableCount} file(s)` : '';
-      const coursesSummary = currentJsonIsDirectory ? `${res.courseCount} course(s) · ` : '';
-      jsonCourseLessons.textContent = `${coursesSummary}${res.lessonCount || 0} lesson(s)${filesSummary}`;
       jsonCourseBadge.classList.remove('hidden');
       applySourceMode('from-json');
+      updateJsonBadgeSummary(res);
+
+      if (currentJsonIsDirectory && loadedFolderManifests.length > 1) {
+        openFolderCourseSelector(loadedFolderManifests);
+      }
     }
 
     async function promptAndLoadJson() {
@@ -818,12 +1043,24 @@
       btnBrowseJsonFolder.addEventListener('click', promptAndLoadFolder);
     }
 
+    if (btnSelectFolderCourses) {
+      btnSelectFolderCourses.addEventListener('click', () => {
+        if (currentJsonIsDirectory && loadedFolderManifests.length > 1) {
+          openFolderCourseSelector(loadedFolderManifests);
+        }
+      });
+    }
+
     if (btnCloseJson) {
       btnCloseJson.addEventListener('click', () => {
         currentJsonIsDirectory = false;
+        currentJsonMode = 'manifest';
+        loadedFolderManifests = [];
+        selectedManifestPaths = new Set();
         jsonManifestPath.value = '';
         jsonSampleUrl = null;
         jsonCourseBadge.classList.add('hidden');
+        if (btnSelectFolderCourses) btnSelectFolderCourses.classList.add('hidden');
         applySourceMode('url');
       });
     }
@@ -850,37 +1087,39 @@
     function updateStatusUI(state, text = '') {
       if (!statusIndicator || !statusLabel) return;
       statusIndicator.className = 'w-2 h-2 rounded-full shrink-0';
+      const cleanText = typeof text === 'string' ? text.trim() : '';
 
       switch (state) {
         case 'ready':
         case 'idle':
           statusIndicator.classList.add('bg-emerald-500', 'animate-pulse');
-          statusLabel.textContent = 'Ready to Backup';
+          statusLabel.textContent = cleanText || 'Ready to Backup';
           break;
         case 'scraping':
           statusIndicator.classList.add('bg-amber-500', 'animate-pulse');
-          statusLabel.textContent = 'Scraping Course...';
+          statusLabel.textContent = cleanText || 'Scraping Course...';
           break;
         case 'downloading':
           statusIndicator.classList.add('bg-indigo-500', 'animate-pulse');
-          statusLabel.textContent = 'Downloading Videos...';
+          statusLabel.textContent = cleanText || 'Downloading...';
           break;
         case 'completed':
           statusIndicator.classList.add('bg-emerald-500');
-          statusLabel.textContent = 'Done';
+          statusLabel.textContent = cleanText || 'Done';
           break;
         case 'cancelled':
           statusIndicator.classList.add('bg-slate-500');
-          statusLabel.textContent = 'Cancelled';
+          statusLabel.textContent = cleanText || 'Cancelled';
           break;
         case 'error':
           statusIndicator.classList.add('bg-rose-500');
-          statusLabel.textContent = 'Error Occurred';
+          statusLabel.textContent = (cleanText && cleanText.length <= 28) ? cleanText : 'Error Occurred';
           break;
         default:
           statusIndicator.classList.add('bg-slate-500');
-          statusLabel.textContent = 'Ready to Backup';
+          statusLabel.textContent = cleanText || 'Ready to Backup';
       }
+      statusLabel.title = cleanText || statusLabel.textContent;
     }
 
     const btnClearConsole = document.getElementById('btnClearConsole');
@@ -934,8 +1173,26 @@
       validateForm();
     }
 
+    function restoreModalInputSection() {
+      const inputSection = document.getElementById('modalPromptInputSection');
+      if (inputSection) inputSection.classList.remove('hidden');
+      btnModalSubmit.disabled = false;
+      btnModalSubmit.classList.remove('opacity-50', 'cursor-not-allowed');
+    }
+
     // Prompt submit helpers
     function submitPromptInput() {
+      if (promptModalMode === 'json-folder') {
+        if (typeof folderConfirmCallback === 'function') {
+          folderConfirmCallback();
+        }
+        promptModal.classList.add('hidden');
+        restoreModalInputSection();
+        promptModalMode = 'engine';
+        folderConfirmCallback = null;
+        return;
+      }
+
       const val = modalPromptInput.value.trim();
       if (val !== '') {
         window.api.sendPromptInput(val);
@@ -948,6 +1205,14 @@
 
     btnModalSubmit.addEventListener('click', submitPromptInput);
     btnModalCancel.addEventListener('click', () => {
+      if (promptModalMode === 'json-folder') {
+        promptModal.classList.add('hidden');
+        restoreModalInputSection();
+        promptModalMode = 'engine';
+        folderConfirmCallback = null;
+        return;
+      }
+
       window.api.cancelArchive();
       promptModal.classList.add('hidden');
       modalPromptInput.value = '';
@@ -1099,6 +1364,27 @@
         return;
       }
 
+      // Clear stale domain-named cookies path from localStorage when switching to another domain
+      const rawCookiesPath = cookiesPathInput.value ? cookiesPathInput.value.trim() : '';
+      if (rawCookiesPath) {
+        try {
+          const currentHost = new URL(url).hostname.replace(/^www\./, '').toLowerCase();
+          const baseName = rawCookiesPath.split(/[\\/]/).pop().toLowerCase();
+          const domainCookieMatch = baseName.match(/^([a-z0-9.-]+\.[a-z]{2,})(?:_cookies)?\.json$/i);
+          if (domainCookieMatch) {
+            const cookieDomain = domainCookieMatch[1].replace(/^www\./, '');
+            const sameSite = currentHost === cookieDomain ||
+              currentHost.endsWith('.' + cookieDomain) ||
+              cookieDomain.endsWith('.' + currentHost);
+            if (!sameSite) {
+              cookiesPathInput.value = '';
+              localStorage.removeItem('cp_cookiesPath');
+              if (btnResetCookies) btnResetCookies.classList.add('hidden');
+            }
+          }
+        } catch (_) { }
+      }
+
       const matched = supportedPlatforms.find(p => {
         return p.domains && p.domains.some(d => url.includes(d.toLowerCase()));
       });
@@ -1205,7 +1491,8 @@
 
       if (mode === 'from-json') {
         const hasJson = jsonManifestPath && jsonManifestPath.value && jsonManifestPath.value.trim() !== '';
-        btnStart.disabled = !hasJson || !anyActionSelected || isEulaOk === false || isRunning;
+        const hasSelectedCourses = !currentJsonIsDirectory || loadedFolderManifests.length <= 1 || selectedManifestPaths.size > 0;
+        btnStart.disabled = !hasJson || !hasSelectedCourses || !anyActionSelected || isEulaOk === false || isRunning;
         return;
       }
 
@@ -1485,7 +1772,12 @@
       saveLayerPreferences();
 
       if (mode === 'from-json') {
-        updateStatusUI('downloading', 'Initializing download...');
+        updateStatusUI(
+          'downloading',
+          (includeTranscripts && !includeMedia && !includeDownloads)
+            ? (localWhisper ? 'Checking subtitles / Whisper...' : 'Checking subtitles...')
+            : 'Initializing download...'
+        );
         window.api.startFromJson({
           jsonPath: jsonManifestPath.value.trim(),
           downloadPath: downloadPathInput.value,
@@ -1495,7 +1787,10 @@
           includeMedia,
           audioOnly: isAudioOnly,
           localWhisper,
-          whisperLang
+          whisperLang,
+          ...(currentJsonIsDirectory && loadedFolderManifests.length > 0
+            ? { selectedFiles: Array.from(selectedManifestPaths) }
+            : {})
         });
         return;
       }
@@ -1625,8 +1920,9 @@
                     }
                     const currentBat = batPaths[i];
                     const batName = currentBat.split(/[\\/]/).pop();
-                    log(`Starting in-app download [${i + 1}/${batPaths.length}]: ${batName}`, 'info');
-                    updateStatusUI('downloading', `Downloading [${i + 1}/${batPaths.length}]...`);
+                    const isSubsBat = /_subs\.(?:bat|sh)$/i.test(currentBat);
+                    log(`Starting ${isSubsBat ? 'subtitle check' : 'in-app download'} [${i + 1}/${batPaths.length}]: ${batName}`, 'info');
+                    updateStatusUI('downloading', isSubsBat ? `Checking subs [${i + 1}/${batPaths.length}]...` : `Downloading [${i + 1}/${batPaths.length}]...`);
                     progressBar.style.width = '0%';
                     progressPercent.textContent = '0%';
                     try {
@@ -1728,6 +2024,9 @@
 
     // Handle interactive prompts from engine
     window.api.onPrompt((data) => {
+      promptModalMode = 'engine';
+      folderConfirmCallback = null;
+      restoreModalInputSection();
       const question = typeof data === 'object' && data.promptText ? data.promptText : (typeof data === 'string' ? data : '');
       const modalTitle = document.getElementById('modalTitle');
       const modalSubtitle = document.getElementById('modalSubtitle');

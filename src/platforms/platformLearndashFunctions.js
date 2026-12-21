@@ -87,23 +87,24 @@ async function getCourses(page, baseUrl) {
     });
   }
 
-  // Candidate URLs to probe:
-  // 1. Current page (where login redirected or where user landed)
-  // 2. Base URL
-  // 3. Common LMS slugs: /szkolenia/, /kursy/, /courses/, /moje-kursy/, /moje-szkolenia/, /my-courses/
+  // Candidate URLs to probe: common LMS catalog slugs.
+  // The current page / base URL are intentionally NOT probed first: the homepage
+  // often renders a "my courses" dashboard widget with a handful of course links,
+  // which used to trigger an early break before the real (paginated) catalog was
+  // ever reached. currentUrl is kept only as a last-resort fallback.
   const currentUrl = page.url();
   const candidateUrls = [
-    currentUrl,
-    cleanBase + '/',
+    cleanBase + '/courses/',
     cleanBase + '/szkolenia/',
     cleanBase + '/kursy/',
-    cleanBase + '/courses/',
     cleanBase + '/moje-kursy/',
     cleanBase + '/moje-szkolenia/',
-    cleanBase + '/my-courses/'
+    cleanBase + '/my-courses/',
+    currentUrl
   ];
 
   const checkedUrls = new Set();
+  const MAX_LIST_PAGES = 50; // safety cap against infinite pagination loops
 
   for (const candidateUrl of candidateUrls) {
     if (checkedUrls.has(candidateUrl)) continue;
@@ -115,6 +116,7 @@ async function getCourses(page, baseUrl) {
       }
 
       let nextPageUrl = candidateUrl;
+      let pageCount = 0;
       do {
         const found = await extractCoursesFromPage();
         for (const item of found) {
@@ -124,17 +126,17 @@ async function getCourses(page, baseUrl) {
           }
         }
 
-        if (found.length > 0) {
-          nextPageUrl = await page.evaluate(() => {
-            const next = document.querySelector('a.next.page-numbers, .ld-pagination a.next:not(.disabled)');
-            return next ? next.href : null;
-          });
-          if (nextPageUrl && !checkedUrls.has(nextPageUrl)) {
-            checkedUrls.add(nextPageUrl);
-            await page.goto(nextPageUrl, { waitUntil: 'domcontentloaded', timeout: 20000 });
-          } else {
-            nextPageUrl = null;
-          }
+        // Always follow the "next" pagination link when present, even if this
+        // page yielded no courses (e.g. an empty first catalog page whose cards
+        // only render on later pages).
+        pageCount++;
+        nextPageUrl = await page.evaluate(() => {
+          const next = document.querySelector('a.next.page-numbers, .ld-pagination a.next:not(.disabled)');
+          return next ? next.href : null;
+        });
+        if (nextPageUrl && !checkedUrls.has(nextPageUrl) && pageCount < MAX_LIST_PAGES) {
+          checkedUrls.add(nextPageUrl);
+          await page.goto(nextPageUrl, { waitUntil: 'domcontentloaded', timeout: 20000 });
         } else {
           nextPageUrl = null;
         }

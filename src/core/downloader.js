@@ -5,6 +5,7 @@ const http = require('http');
 const { spawn, execSync } = require('child_process');
 const axios = require('axios');
 const contentDisposition = require('content-disposition');
+const { refreshVideoUrl, needsInlineUrlRefresh } = require('./extractors');
 
 // MIME type to file extension mapping
 const MIME_EXTENSION_MAP = {
@@ -611,6 +612,16 @@ async function downloadVideoInline(videoUrl, title, courseDir, options = {}) {
         throw new Error(`yt-dlp is required to download streams (${videoUrl}). Please install yt-dlp or place yt-dlp.exe in bin/.`);
     }
 
+    const refreshed = await refreshVideoUrl(videoUrl, {
+        referer: options.referer || '',
+        lessonUrl: options.lessonUrl || ''
+    });
+    const effectiveVideoUrl = refreshed.mediaUrl;
+    const effectiveReferer = refreshed.referer;
+    if (refreshed.refreshed && options.onLog) {
+        options.onLog(`[${refreshed.provider.toUpperCase()}] Resolved fresh stream for "${safeTitle}"...`);
+    }
+
     if (options.onLog) options.onLog(`[yt-dlp] Downloading stream for "${safeTitle}"...`);
 
     const args = [
@@ -619,16 +630,16 @@ async function downloadVideoInline(videoUrl, title, courseDir, options = {}) {
         '--no-update',
         '--no-playlist',
         '-S', 'ext:mp4',
-        videoUrl,
+        effectiveVideoUrl,
         '-o', targetFile
     ];
 
-    if (options.referer) {
-        args.push('--referer', options.referer);
+    if (effectiveReferer) {
+        args.push('--referer', effectiveReferer);
     }
 
     return new Promise((resolve, reject) => {
-        const proc = spawn(executable, args, { shell: true });
+        const proc = spawn(executable, args, { shell: false });
         registerActiveProcess(proc);
 
         proc.stdout.on('data', (chunk) => {
@@ -678,6 +689,39 @@ async function downloadVideoInline(videoUrl, title, courseDir, options = {}) {
  * @param {Function} [options.onStatus] (state: string, text: string) => void
  * @returns {Promise<void>}
  */
+function parseCommandArgs(commandLine, unescapeBatPercent = false) {
+    const tokens = [];
+    let current = '';
+    let inQuotes = null;
+    for (let i = 0; i < commandLine.length; i++) {
+        const ch = commandLine[i];
+        if (inQuotes) {
+            if (ch === inQuotes) {
+                inQuotes = null;
+            } else {
+                current += ch;
+            }
+        } else if (ch === '"' || ch === "'") {
+            inQuotes = ch;
+        } else if (/\s/.test(ch)) {
+            if (current.length > 0) {
+                tokens.push(unescapeBatPercent ? current.replace(/%%/g, '%') : current);
+                current = '';
+            }
+        } else {
+            current += ch;
+        }
+    }
+    if (current.length > 0) {
+        tokens.push(unescapeBatPercent ? current.replace(/%%/g, '%') : current);
+    }
+    return tokens;
+}
+
+/**
+ * Executes a generated .bat or .sh download script with real-time progress reporting
+ * and cancellation support.
+ */
 function runBatchDownload(scriptPath, options = {}) {
     return new Promise((resolve, reject) => {
         try {
@@ -686,6 +730,14 @@ function runBatchDownload(scriptPath, options = {}) {
             }
         } catch (e) { }
 
+        const isWin = process.platform === 'win32';
+        if (!isWin && /\.bat$/i.test(scriptPath)) {
+            const shCandidate = scriptPath.replace(/\.bat$/i, '.sh');
+            if (fs.existsSync(shCandidate)) {
+                scriptPath = shCandidate;
+            }
+        }
+
         if (!fs.existsSync(scriptPath)) {
             return reject(new Error(`Script file not found: ${scriptPath}`));
         }
@@ -693,40 +745,51 @@ function runBatchDownload(scriptPath, options = {}) {
         const scriptDir = path.dirname(scriptPath);
         const scriptName = path.basename(scriptPath);
 
-        const isSubsScript = /_subs\.bat$/i.test(scriptPath);
-        const isAudioScript = /_audio\.bat$/i.test(scriptPath);
+        const isSubsScript = /_subs\.(?:bat|sh)$/i.test(scriptPath);
+        const isAudioScript = /_audio\.(?:bat|sh)$/i.test(scriptPath);
         const itemTypeLabel = isSubsScript ? 'Transcript' : (isAudioScript ? 'Audio' : 'Video');
         const itemTypeNoun = isSubsScript ? 'transcript(s)' : (isAudioScript ? 'audio track(s)' : 'video(s)');
 
         // Count download commands in the script to calculate multi-item progress
         let totalVideos = 1;
         let hasExplicitBackupItems = false;
+        let scriptLines = [];
         try {
-            const lines = fs.readFileSync(scriptPath, 'utf8').split(/\r?\n/);
-            const itemLines = lines.filter(l => /^\s*echo\s+"?\[backup-item\]/i.test(l));
+            scriptLines = fs.readFileSync(scriptPath, 'utf8').split(/\r?\n/);
+            const itemLines = scriptLines.filter(l => /^\s*echo\s+"?\[backup-item\]/i.test(l));
             if (itemLines.length > 0) {
                 totalVideos = itemLines.length;
                 hasExplicitBackupItems = true;
             } else {
-                const dlCommands = lines.filter(l => /^\s*(curl|yt-dlp)\b/i.test(l));
+                const dlCommands = scriptLines.filter(l => /^\s*(curl|yt-dlp)\b/i.test(l));
                 if (dlCommands.length > 0) totalVideos = dlCommands.length;
             }
         } catch (e) { }
 
-        const isWin = process.platform === 'win32';
+        const hasRefreshableCommands = scriptLines.some(l => needsInlineUrlRefresh(l, l));
+        const isBatScript = /\.bat$/i.test(scriptPath);
+
         const cmd = isWin
             ? (process.env.ComSpec || process.env.COMSPEC || 'C:\\Windows\\System32\\cmd.exe')
             : (process.env.SHELL || '/bin/bash');
         const args = isWin ? ['/d', '/c', scriptPath] : [scriptPath];
 
         if (options.onLog) {
-            options.onLog(`[Batch Downloader] Starting download for ${totalVideos} ${itemTypeNoun}...`, 'info');
+            options.onLog(
+                isSubsScript
+                    ? `[Batch Downloader] Checking subtitles for ${totalVideos} video lesson(s)...`
+                    : `[Batch Downloader] Starting download for ${totalVideos} ${itemTypeNoun}...`,
+                'info'
+            );
         }
         if (options.onProgress) {
             options.onProgress(0);
         }
         if (options.onStatus) {
-            options.onStatus('downloading', `Downloading ${isSubsScript ? 'Transcripts' : (isAudioScript ? 'Audio' : 'Videos')}...`);
+            options.onStatus(
+                'downloading',
+                isSubsScript ? 'Checking subtitles...' : (isAudioScript ? 'Downloading Audio...' : 'Downloading Videos...')
+            );
         }
 
         const binCandidates = [
@@ -746,14 +809,13 @@ function runBatchDownload(scriptPath, options = {}) {
             }
         }
 
-        const proc = spawn(cmd, args, { cwd: scriptDir, shell: false, env });
-        registerActiveProcess(proc);
-
         let currentVideoIndex = 0;
         let currentItemKey = '';
         let currentFileName = '';
         let lastReportedMilestone = -1;
         let lastLogTime = 0;
+        let subtitlesSaved = 0;
+        const startVerb = isSubsScript ? 'Checking subtitles' : 'Started downloading';
 
         const handleLine = (rawLine) => {
             const line = rawLine.trim();
@@ -777,7 +839,7 @@ function runBatchDownload(scriptPath, options = {}) {
                     const displayIdx = Math.min(currentVideoIndex, totalVideos);
                     const fileLabel = currentFileName ? `: ${currentFileName}` : '';
                     if (options.onLog) {
-                        options.onLog(`[${itemTypeLabel} ${displayIdx}/${totalVideos}] Started downloading${fileLabel}`, 'info');
+                        options.onLog(`[${itemTypeLabel} ${displayIdx}/${totalVideos}] ${startVerb}${fileLabel}`, 'info');
                     }
                     if (options.onProgress && totalVideos > 0) {
                         const basePercent = Math.min(99, Math.round(((displayIdx - 1) / totalVideos) * 100));
@@ -798,7 +860,7 @@ function runBatchDownload(scriptPath, options = {}) {
                     const fileLabel = currentFileName ? `: ${currentFileName}` : '';
                     if (options.onLog) {
                         const displayIdx = Math.min(currentVideoIndex, totalVideos);
-                        options.onLog(`[${itemTypeLabel} ${displayIdx}/${totalVideos}] Started downloading${fileLabel}`, 'info');
+                        options.onLog(`[${itemTypeLabel} ${displayIdx}/${totalVideos}] ${startVerb}${fileLabel}`, 'info');
                     }
                 } else if (!currentFileName) {
                     currentFileName = detectedName;
@@ -817,7 +879,8 @@ function runBatchDownload(scriptPath, options = {}) {
                     const fileLabel = currentFileName ? `: ${currentFileName}` : '';
                     if (options.onLog) {
                         const displayIdx = Math.min(currentVideoIndex, totalVideos);
-                        options.onLog(`[${itemTypeLabel} ${displayIdx}/${totalVideos}] Started downloading stream${fileLabel}`, 'info');
+                        const streamVerb = isSubsScript ? 'Checking subtitles' : 'Started downloading stream';
+                        options.onLog(`[${itemTypeLabel} ${displayIdx}/${totalVideos}] ${streamVerb}${fileLabel}`, 'info');
                     }
                 } else if (!currentFileName) {
                     currentFileName = detectedName;
@@ -895,6 +958,18 @@ function runBatchDownload(scriptPath, options = {}) {
                 return;
             }
 
+            // Detect yt-dlp subtitle download completion (since --write-subs logs this line)
+            const subWrittenMatch = line.match(/^\[(?:info|download)\]\s+Writing video subtitles to:\s+([^\r\n]+)/i);
+            if (subWrittenMatch) {
+                subtitlesSaved++;
+                const savedSubName = path.basename(subWrittenMatch[1].trim());
+                if (options.onLog) {
+                    const videoIdx = Math.min(totalVideos, Math.max(1, currentVideoIndex));
+                    options.onLog(`[${itemTypeLabel} ${videoIdx}/${totalVideos}] ✔ Saved subtitle: ${savedSubName}`, 'success');
+                }
+                return;
+            }
+
             // Filter out benign / cosmetic warnings from yt-dlp (e.g. version notice or Vimeo fallback XML parse)
             if (/older than \d+ days|--no-update|failed to parse xml|not well-formed/i.test(line)) {
                 return;
@@ -929,6 +1004,96 @@ function runBatchDownload(scriptPath, options = {}) {
             }
         };
 
+        const finishSuccess = () => {
+            if (options.onProgress) options.onProgress(100);
+            if (options.onStatus) options.onStatus('completed', 'Done');
+            if (options.onLog) {
+                if (isSubsScript) {
+                    options.onLog(
+                        subtitlesSaved > 0
+                            ? `[Batch Downloader] Subtitle check complete (${subtitlesSaved} subtitle file(s) saved).`
+                            : `[Batch Downloader] Subtitle check complete (no platform subtitles found).`,
+                        subtitlesSaved > 0 ? 'success' : 'info'
+                    );
+                } else {
+                    options.onLog(`[Batch Downloader] All course ${isAudioScript ? 'audio tracks' : 'videos'} downloaded successfully!`, 'success');
+                }
+            }
+            resolve(true);
+        };
+
+        if (hasRefreshableCommands) {
+            (async () => {
+                const ytdlpInfo = await checkTool('yt-dlp');
+                const ytdlpBin = ytdlpInfo.path || 'yt-dlp';
+                for (const rawLine of scriptLines) {
+                    const trimmed = rawLine.trim();
+                    if (!trimmed || /^(@echo\s+off|chcp|@?cd\b|#!|mkdir\b)/i.test(trimmed)) continue;
+
+                    if (/^echo\s+/i.test(trimmed)) {
+                        handleLine(trimmed.replace(/^echo\s+/i, '').replace(/^["']|["']$/g, ''));
+                        continue;
+                    }
+
+                    if (!/^(curl|yt-dlp)\b/i.test(trimmed)) continue;
+
+                    const [exe, ...cmdArgs] = parseCommandArgs(trimmed, isBatScript);
+                    const isYt = exe.toLowerCase() === 'yt-dlp';
+                    const binToRun = isYt ? ytdlpBin : exe;
+
+                    if (isYt) {
+                        const refIdx = cmdArgs.indexOf('--referer');
+                        const refVal = (refIdx !== -1 && cmdArgs[refIdx + 1]) ? cmdArgs[refIdx + 1] : '';
+                        const refreshIdx = cmdArgs.findIndex((a, idx) => (refIdx === -1 || idx !== refIdx + 1) && /^https?:\/\//i.test(a) && needsInlineUrlRefresh(a, refVal));
+                        if (refreshIdx !== -1) {
+                            const refreshed = await refreshVideoUrl(cmdArgs[refreshIdx], { referer: refVal });
+                            if (refreshed.refreshed) {
+                                if (options.onLog) {
+                                    options.onLog(`[${refreshed.provider.toUpperCase()}] Refreshing stream URL for "${currentFileName || 'lesson'}"...`, 'info');
+                                }
+                                cmdArgs[refreshIdx] = refreshed.mediaUrl;
+                                if (refreshed.referer) {
+                                    if (refIdx !== -1 && cmdArgs[refIdx + 1]) {
+                                        cmdArgs[refIdx + 1] = refreshed.referer;
+                                    } else {
+                                        cmdArgs.push('--referer', refreshed.referer);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    streamBuffer = '';
+                    const exitResult = await new Promise((resStep, rejStep) => {
+                        const child = spawn(binToRun, cmdArgs, { cwd: scriptDir, shell: false, env });
+                        registerActiveProcess(child);
+                        child.stdout.on('data', processBuffer);
+                        child.stderr.on('data', processBuffer);
+                        child.on('close', (code) => {
+                            if (streamBuffer.trim()) handleLine(streamBuffer.trim());
+                            if (child.isKilledByApp) return resStep({ killed: true });
+                            resStep({ code });
+                        });
+                        child.on('error', rejStep);
+                    });
+
+                    if (exitResult.killed) {
+                        if (currentFileName) cleanupPartialFilesForItem(scriptDir, currentFileName);
+                        if (options.onLog) options.onLog(`[Batch Downloader] Download stopped by user.`, 'warning');
+                        return resolve(false);
+                    }
+                    if (exitResult.code !== 0) {
+                        return reject(new Error(`Download script exited with code ${exitResult.code}`));
+                    }
+                }
+                finishSuccess();
+            })().catch(reject);
+            return;
+        }
+
+        const proc = spawn(cmd, args, { cwd: scriptDir, shell: false, env });
+        registerActiveProcess(proc);
+
         proc.stdout.on('data', processBuffer);
         proc.stderr.on('data', processBuffer);
 
@@ -944,10 +1109,7 @@ function runBatchDownload(scriptPath, options = {}) {
                 return resolve(false);
             }
             if (code === 0) {
-                if (options.onProgress) options.onProgress(100);
-                if (options.onStatus) options.onStatus('completed', 'Done');
-                if (options.onLog) options.onLog(`[Batch Downloader] All course ${isSubsScript ? 'transcripts' : 'media'} downloaded successfully!`, 'success');
-                resolve(true);
+                finishSuccess();
             } else {
                 reject(new Error(`Download script exited with code ${code}`));
             }
